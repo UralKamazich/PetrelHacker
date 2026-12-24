@@ -284,6 +284,12 @@
                 <label class="field"><span>Depth max</span><input id="curve-depth-max" type="number" step="0.1"></label>
               </div>
               <div id="curve-controls"></div>
+              <div class="curve-shift-save">
+                <label class="check-row" title="Channels whose values change at the same depths come from the same model and are shifted together"><input type="checkbox" id="curve-shift-same-model" checked><span>Shift all channels of the same model</span></label>
+                <label class="check-row"><input type="checkbox" id="curve-shift-whole-well"><span>All ports of the well</span></label>
+                <button class="soft-button" id="save-curve-shift">Save shift</button>
+                <div class="curve-shift-note" id="curve-shift-note"></div>
+              </div>
             </section>
             <section class="panel span-6 plot-panel">
               <div class="curve-nav">
