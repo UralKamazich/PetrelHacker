@@ -9,6 +9,7 @@ from core.interval_metrics import (
     IntervalMetricSettings,
     calculate_interval_metrics,
     write_interval_metrics_description,
+    write_interval_metrics_xlsx,
 )
 
 
@@ -125,6 +126,8 @@ def test_calculate_interval_metrics_warns_for_missing_cells() -> None:
             "TVDSS_BOT_TOTAL": 110.0,
             "TVDSS_TOP_LOCAL": 100.0,
             "TVDSS_BOT_LOCAL": 110.0,
+            "HGROSS_TOTAL": 10.0,
+            "HGROSS_LOCAL": 10.0,
             # Windows and barrier columns depend only on the settings and boundary marks.
             "CLAY_WINDOW_M": 15.0,
             "BARRIER_WINDOW_M": 15.0,
@@ -132,6 +135,15 @@ def test_calculate_interval_metrics_warns_for_missing_cells() -> None:
             "BARRIER_TOP_LOCAL": 0.0,
             "BARRIER_BOT_KIND": "seal",
             "BARRIER_BOT_LOCAL": 0.0,
+            "Eff_est": "",
+            "H_Total": 10.0,
+            "H_Local": 10.0,
+            "SC_Top": "",
+            "SC_Bot": "",
+            "HasTop": 0,
+            "HasBot": 0,
+            "LogH_Top": 0.0,
+            "LogH_Bot": 0.0,
         }
     ]
     assert "No extracted cells found for B_1; tried Well/Port and X/Y." in result.warnings
@@ -486,6 +498,7 @@ def test_write_interval_metrics_description_next_to_xlsx(tmp_path) -> None:
     assert "KP1" in text
     assert "внутренний NTG принимается равным 1 при PORO > 0" in text
     assert "Example warning." in text
+    assert "Eff_est" in text and "LogH_Bot" in text
 
 
 def test_calculate_interval_metrics_writes_fixed_channels_under_stable_names() -> None:
@@ -962,6 +975,7 @@ def test_stress_contrasts_are_empty_without_shmin_or_barrier_shale() -> None:
     row = result.rows[0]
     assert row["SC_Local_Top_MinMax"] == ""
     assert row["SCxH_Local_Bot_MedianMedian"] == ""
+    assert row["SC_Local_MIN"] == row["SCxH_Local_MIN"] == ""
     assert row["SC_Total_Asym_MinStarMedian"] == ""
 
     # Every cell is reservoir: no NonNet cells in the barriers, no contrast.
@@ -1040,7 +1054,9 @@ def test_clay_window_changes_clay_intervals_and_cap_rock_barriers() -> None:
     assert "Thickness_TopTotal_m15m" not in row
     assert row["BARRIER_TOP_KIND"] == "seal"
     assert row["Thickness_TopBarrier"] == 5.0
+    assert row["HasTop"] == row["LogH_Top"] == 0
     assert row["Shmin_min_TopBarrier"] == 100.0
+    assert row["SCxH_Local_Top_MinStarMaxStar"] == row["SC_Local_Top_MinStarMaxStar"] * 50.0
     assert row["BARRIER_BOT_KIND"] == "interlayer"
     assert row["Thickness_BotBarrier"] == 10.0
     assert row["SC_Total_Top_MinMax"] == 100.0 - 105.0
@@ -1053,10 +1069,83 @@ def test_barrier_window_limits_internal_barriers_only() -> None:
     assert row["BARRIER_TOP_KIND"] == "interlayer"
     assert row["BARRIER_TOP_LOCAL"] == 10.0
     assert row["Thickness_TopBarrier"] == 3.0
-    assert row["SCxH_Local_Top_MinMax"] == row["SC_Local_Top_MinMax"] * 3.0
+    assert row["SCxH_Local_Top_MinMax"] == row["SC_Local_Top_MinMax"] * 10.0
     assert row["BARRIER_BOT_KIND"] == "seal_total"
+    assert row["SCxH_Local_Bot_MinMax"] == row["SC_Local_Bot_MinMax"] * 50.0
     assert row["Thickness_BotBarrier"] == 5.0
     assert row["Shmin_min_BotBarrier"] == 130.0
+
+
+def test_gross_thickness_tracks_picks_independently_of_cell_coverage() -> None:
+    intervals = _barrier_intervals(95, 130).assign(HGROSS_TOTAL=None, HGROSS_LOCAL=999.0)
+    cells = _barrier_cells().iloc[5:6]
+    row = calculate_interval_metrics(cells, intervals).rows[0]
+    assert row["HGROSS_TOTAL"] == 30
+    assert row["HGROSS_LOCAL"] == 15
+    assert row["Thickness_Local"] == 5
+    intervals["TVDSS_BOT_LOCAL"] = None
+    assert calculate_interval_metrics(cells, intervals).rows[0]["HGROSS_LOCAL"] == ""
+
+
+def test_full_interlayer_height_does_not_expand_shmin_window() -> None:
+    row, _ = _window_row(85.0, 145.0, clay=5.0, barrier=15.0)
+    assert row["Thickness_TopBarrier"] == row["Thickness_BotBarrier"] == 15
+    assert row["Shmin_max_BotBarrier"] == 130
+    assert row["HasTop"] == row["HasBot"] == 1
+    assert row["LogH_Top"] == math.log1p(20)
+    assert row["LogH_Bot"] == math.log1p(25)
+    for variant in ("MinMax", "MinStarMaxStar", "MinStarMedian", "MedianMedian"):
+        assert row[f"SCxH_Local_Top_{variant}"] == row[f"SC_Local_Top_{variant}"] * 20
+        assert row[f"SCxH_Local_Bot_{variant}"] == row[f"SC_Local_Bot_{variant}"] * 25
+
+
+def test_profile_efficiency_uses_local_net_even_without_detailed_averages() -> None:
+    settings = IntervalMetricSettings(poro_column="KP1", metric_keys=["thickness"])
+    intervals = _barrier_intervals(95, 130).assign(Eff_est=999, PORO_avg_Local_Net=0.1)
+    for poro, expected in [(0.149, 75), (0.15, 60), (0.156, 60), (0.16, 55), (0.161, 45), (None, ""), (16, "")]:
+        cells = _barrier_cells()
+        cells["KP1"] = cells["NTG"].map({0: 0.3, 1: poro})
+        row = calculate_interval_metrics(cells, intervals, settings).rows[0]
+        assert row["Eff_est"] == expected
+        assert "PORO_avg_Local_Net" not in row
+
+
+def test_profile_export_recalculates_columns_and_preserves_blanks(tmp_path) -> None:
+    intervals = _barrier_intervals(95, 130).assign(H_Local=999, SC_Top=999, HasBot=999)
+    missing = intervals.assign(Well="B", TVDSS_BOT_LOCAL=None)
+    cells = _barrier_cells().assign(PORO=0.17)
+    result = calculate_interval_metrics(
+        cells, pd.concat([missing, intervals], ignore_index=True),
+        IntervalMetricSettings(shmin_column="Shm", metric_keys=["poro_avg"]),
+    )
+    blank, row = result.rows
+    assert blank["SC_Top"] == blank["H_Local"] == blank["Eff_est"] == ""
+    assert blank["HasBot"] == blank["LogH_Bot"] == ""
+    assert row["SC_Top"] == row["SC_Local_Top_MinStarMaxStar"] == -5
+    assert row["SC_Bot"] == row["SC_Local_Bot_MinStarMaxStar"] == 20
+    assert row["H_Total"] == 30 and row["H_Local"] == 15
+    assert row["Eff_est"] == 45
+    path = tmp_path / "metrics.xlsx"
+    write_interval_metrics_xlsx(result, path)
+    saved = pd.read_excel(path)
+    assert list(saved.columns[-9:]) == [
+        "Eff_est", "H_Total", "H_Local", "SC_Top", "SC_Bot", "HasTop", "HasBot", "LogH_Top", "LogH_Bot",
+    ]
+    assert "Кластер" not in saved and "Описание" not in saved
+    assert pd.isna(saved.loc[0, "Eff_est"]) and saved.loc[1, "Eff_est"] == 45
+
+
+def test_local_minima_use_independent_sides_and_ignore_stale_values() -> None:
+    cells = _barrier_cells()
+    cells["Shm"] = cells["TVD_top"].map(lambda z: 110 if z < 105 else 100 if z < 120 else 120)
+    intervals = _barrier_intervals(105, 125).assign(TVDSS_TOP_TOTAL=105, SC_Local_MIN=1, SCxH_Local_MIN=1)
+    settings = IntervalMetricSettings(ntg_column="NTG", shmin_column="Shm", clay_window_m=5)
+    row = calculate_interval_metrics(cells, intervals, settings).rows[0]
+    assert row["SC_Local_MIN"] == 10
+    assert row["SCxH_Local_MIN"] == 20 * 5
+    cells.loc[cells["TVD_top"] >= 120, "Shm"] = None
+    row = calculate_interval_metrics(cells, intervals, settings).rows[0]
+    assert row["SCxH_Local_MIN"] == 10 * 50
 
 
 def test_windows_must_be_positive() -> None:
