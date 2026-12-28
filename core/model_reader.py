@@ -14,7 +14,11 @@ def open_model_reader(path: str | Path, progress=None):
         reader = PetrelProjectReader(model_path)
         reader.open(progress=progress)
         return reader
-    if is_rescue_path(model_path):
+    if model_path.suffix.lower() == ".snp":
+        from core.tnav_reader import TNavigatorReader
+
+        reader = TNavigatorReader(model_path)
+    elif is_rescue_path(model_path):
         reader = RescueReader(model_path)
     else:
         reader = ResqmlReader(model_path)
@@ -34,6 +38,14 @@ def resolve_model_path(path: str | Path) -> Path:
 
     if is_petrel_project_path(model_path):
         return model_path
+
+    if model_path.suffix.lower() == ".snf":
+        return model_path.with_suffix(".snp")
+    projects = sorted(model_path.glob("*.snp"))
+    if len(projects) > 1:
+        raise ValueError("Multiple tNavigator projects found. Select a specific .snp file.")
+    if projects:
+        return projects[0]
 
     rescue_file = _find_rescue_bin(model_path)
     if rescue_file is not None:

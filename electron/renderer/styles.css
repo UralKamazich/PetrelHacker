@@ -1274,6 +1274,29 @@ select {
   padding: 5px 7px;
 }
 
+.section-horizon-list:has(details) {
+  max-height: 235px;
+}
+
+.section-horizon-list summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 0;
+  overflow-wrap: anywhere;
+}
+
+.section-horizon-item .surface-crossings {
+  grid-column: 2;
+  white-space: pre-line;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.section-horizon-item input:not(:checked) ~ .surface-crossings {
+  display: none;
+}
+
 .section-horizon-item {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr);

@@ -49,11 +49,18 @@ class SectionHorizonPoint:
 
 
 @dataclass(frozen=True)
+class HorizonIntersection:
+    md: float | None
+    tvdss: float
+
+
+@dataclass(frozen=True)
 class SectionHorizon:
     uuid: str
     title: str
     k_index: int
     points: list[SectionHorizonPoint]
+    intersections: tuple[HorizonIntersection, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -192,6 +199,28 @@ def extract_well_section(
     )
 
 
+def _intersections(stations, points):
+    """Linear crossings on the sampled profile, never across missing stations."""
+    previous = None
+    for point in points:
+        station = stations[point.station_index]
+        tvd = station.get("tvd")
+        if tvd is None or not np.isfinite(tvd):
+            previous = None
+            continue
+        delta = tvd - point.depth
+        if previous is not None and previous[0].station_index + 1 != point.station_index:
+            previous = None
+        if delta == 0 and (previous is None or previous[1] != 0):
+            yield HorizonIntersection(point.md, point.depth)
+        elif previous is not None and previous[1] * delta < 0:
+            left, gap = previous
+            t = gap / (gap - delta)
+            md = None if left.md is None or point.md is None else left.md + t * (point.md - left.md)
+            yield HorizonIntersection(md, left.depth + t * (point.depth - left.depth))
+        previous = point, delta
+
+
 def _build_section_horizons(
     stations: list[dict[str, float | None]],
     property_reader,
@@ -251,6 +280,15 @@ def _build_section_horizons(
         points_by_uuid: dict[str, list[SectionHorizonPoint]] = {
             str(source.get("selectionUuid") or horizon.uuid): [] for source, horizon in selected
         }
+        sample_independent = getattr(source_reader, "sample_independent_surfaces", None)
+        grid_selected = selected
+        if callable(sample_independent):
+            independent = [(src, h) for src, h in selected if h.k_index < 0]
+            grid_selected = [(src, h) for src, h in selected if h.k_index >= 0]
+            depths = sample_independent([h.uuid for _, h in independent], station_xy)
+            for source, horizon in independent:
+                for index, value in enumerate(depths[horizon.uuid]):
+                    _append_horizon_point(points_by_uuid, source, horizon, stations[index], index, float(value) + offset)
         sample_horizons = getattr(source_reader, "get_named_horizon_depths", None)
         if callable(sample_horizons):
             horizon_uuids = tuple(horizon.uuid for _source, horizon in selected)
@@ -260,7 +298,7 @@ def _build_section_horizons(
                     sampled = depths.get(horizon.uuid)
                     if sampled is not None:
                         _append_horizon_point(points_by_uuid, source, horizon, station, station_index, float(sampled) + offset)
-        else:
+        elif grid_selected:
             indexer = FastGridIndexer(source_reader, source_grid)
             indexer.build_column_index()
             matches = indexer.find_columns(station_xy)
@@ -275,7 +313,7 @@ def _build_section_horizons(
                     float(station["x"]),
                     float(station["y"]),
                 ).get("TVD_interfaces", [])
-                for source, horizon in selected:
+                for source, horizon in grid_selected:
                     k_index = int(horizon.k_index)
                     if 0 <= k_index < len(interfaces):
                         _append_horizon_point(
@@ -295,6 +333,7 @@ def _build_section_horizons(
                     title=horizon.title,
                     k_index=int(horizon.k_index),
                     points=points_by_uuid[selection_uuid],
+                    intersections=tuple(_intersections(stations, points_by_uuid[selection_uuid])),
                 )
             )
     return result
@@ -386,6 +425,9 @@ def _read_section_columns_via_reader(reader, prop, columns: set[tuple[int, int]]
 
 def _read_geometry_columns(reader, grid, columns: set[tuple[int, int]]):
     if not isinstance(reader, ResqmlReader):
+        prepare = getattr(reader, "prepare_columns", None)
+        if callable(prepare):
+            prepare(columns)
         return {column: reader.get_cell_geometry_column(*column) for column in columns}
     if reader.h5_path is None:
         raise ValueError("H5 file was not found next to EPC.")
@@ -516,6 +558,8 @@ def _plane_z_at_xy(interface_points: np.ndarray, x: float, y: float) -> float:
     corners = np.asarray(interface_points, dtype=float)
     finite = np.isfinite(corners).all(axis=1)
     corners = corners[finite]
+    if not np.isfinite(interface_points[:, 2]).any():
+        return float("nan")
     if len(corners) < 3:
         return float(np.nanmean(interface_points[:, 2]))
     matrix = np.column_stack([corners[:, 0], corners[:, 1], np.ones(len(corners), dtype=float)])
@@ -590,6 +634,7 @@ def _sample_trajectory(
     x_values = np.asarray([point.x for point in points], dtype=float)
     y_values = np.asarray([point.y for point in points], dtype=float)
     z_values = np.asarray([point.z for point in points], dtype=float)
+    tvd_values = np.asarray([getattr(point, "tvd", np.nan) for point in points], dtype=float)
 
     if np.isfinite(md_values).all() and np.nanmax(md_values) > np.nanmin(md_values):
         axis = md_values
@@ -614,6 +659,7 @@ def _sample_trajectory(
     x_values = x_values[unique_indices]
     y_values = y_values[unique_indices]
     z_values = z_values[unique_indices]
+    tvd_values = tvd_values[order][unique_indices]
     if len(axis) < 2:
         raise ValueError("Trajectory has fewer than two unique measured points.")
 
@@ -653,6 +699,7 @@ def _sample_trajectory(
                 "x": float(np.interp(value, axis, x_values)),
                 "y": float(np.interp(value, axis, y_values)),
                 "z": float(np.interp(value, axis, z_values)),
+                "tvd": float(np.interp(value, axis, tvd_values)),
             }
         )
     return stations

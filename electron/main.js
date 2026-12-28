@@ -165,7 +165,7 @@ ipcMain.handle('dialog:open-model', async (_event, options) => {
     buttonLabel: 'Select model',
     properties: ['openFile', 'openDirectory'],
     filters: [
-      { name: 'Petrel / RESQML / Rescue', extensions: ['pet', 'epc', 'bin'] },
+      { name: 'tNavigator / Petrel / RESQML / Rescue', extensions: ['snp', 'pet', 'epc', 'bin'] },
       { name: 'All files', extensions: ['*'] }
     ],
     defaultPath: dialogDefaultPath(options, key)
