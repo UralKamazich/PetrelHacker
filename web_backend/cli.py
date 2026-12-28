@@ -266,7 +266,7 @@ def model_source_info(payload: JsonDict) -> None:
         kind=getattr(reader, "backend", "model"),
         path=str(reader.epc_path),
         h5Path=str(reader.h5_path) if reader.h5_path else None,
-        grids=[_dataclass_dict(grid) for grid in reader.list_grids()],
+        grids=[getattr(reader, "grid_to_dict", _dataclass_dict)(grid) for grid in reader.list_grids()],
         propertyCount=len(reader.list_properties()),
     )
 
@@ -1567,7 +1567,7 @@ def _section_cache_key(payload: JsonDict) -> str:
     model_path = resolve_model_path(str(payload.get("path", "")).strip())
     trajectory_path = resolve_model_path(str(payload.get("trajectoryPath", "")).strip()) if payload.get("trajectoryPath") else model_path
     data = {
-        "version": 6,
+        "version": 7,
         "model": _file_cache_identity(model_path),
         "trajectory": _file_cache_identity(trajectory_path),
         "gridUuid": str(payload.get("gridUuid", "")).strip(),
@@ -1585,6 +1585,14 @@ def _section_cache_key(payload: JsonDict) -> str:
 
 
 def _file_cache_identity(path: Path) -> JsonDict:
+    if path.suffix.lower() == ".snp":
+        root = path.with_suffix(".snf")
+        return {"path": str(path.resolve()), "resources": [
+            _file_cache_identity(root / name) for name in (
+                "project_save_guid.txt", "State/Objects/data_objects.rec", "State/Resources/structure.res",
+                "State/ProjectHistory/project_history.rec",
+            )
+        ]}
     try:
         stat = path.stat()
         return {
@@ -1863,6 +1871,8 @@ def _select_grid(grids: list[object], grid_uuid: str, label: str, backend: str) 
             if getattr(grid, "uuid", None) == grid_uuid:
                 return grid
         raise ValueError(f"Selected grid was not found for {label}: {grid_uuid}")
+    if backend == "tnavigator" and len(grids) > 1:
+        raise ValueError(f"{label}: select a tNavigator grid before loading.")
     if backend == "petrel-project" and len(grids) > 1:
         titles = ", ".join(getattr(grid, "title", getattr(grid, "uuid", "?")) for grid in grids[:5])
         raise ValueError(f"{label}: select one internal Petrel model before loading. Available: {titles}")

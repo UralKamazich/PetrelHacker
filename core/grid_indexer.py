@@ -57,6 +57,7 @@ class FastGridIndexer:
                 float(np.nanmin(y_values)),
                 float(np.nanmax(y_values)),
             )
+            self._bbox = getattr(self.reader, "column_bounds", self._bbox)
             return
 
         points_path = self._points_hdf_path()

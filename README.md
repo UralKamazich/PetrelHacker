@@ -9,7 +9,23 @@ interval metrics and provides curve QC.
 - Backend: Python (`web_backend/cli.py` + `core/`), one process per command,
   JSON events over stdout. Packaged builds ship it as a PyInstaller executable.
 - Model sources: native Petrel projects (`.pet`), RESQML (`.epc` + `.h5`),
-  Petrel Rescue (`.bin` folder). Up to three models at once.
+  Petrel Rescue (`.bin` folder), tNavigator (`.snp` with its matching `.snf`
+  directory). Up to three models at once.
+
+For tNavigator m254 use Python 3.14+ (standard library zstd). Select the
+`.snp` and choose a grid before loading. Direct reads support axis-aligned
+regular XY grids with shared layer interfaces, cell properties in source
+units, and active well trajectories. Local refinements are not supported.
+No Petrel installation or conversion is required.
+
+In Sections > New section, Named surfaces groups grid interfaces by grid,
+rectangular structural surfaces by structural model, and recognized depth
+maps (Krovl_map_achN and AchN_bot_coll) by source folder. Grid boundaries
+require a saved proportional layering recipe with a continuous sequence of
+zones matching NK. No boundaries are borrowed from other grids.
+MD and TVDSS crossings are interpolated between successive profile samples.
+Reduce the sample step to resolve closely spaced crossings. Missing samples
+break the profile; surfaces are not extrapolated beyond their coverage.
 
 ## Branches
 
