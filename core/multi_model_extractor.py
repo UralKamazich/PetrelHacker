@@ -226,6 +226,14 @@ class MultiModelPropertyExtractor:
         _log(log_callback, f"Property diagnostics: {'enabled' if self.write_diagnostics else 'disabled'}")
         if self.parallel_workers > 1:
             _log(log_callback, f"Parallel sleeve workers: {self.parallel_workers}")
+        for context in self.contexts:
+            prepare = getattr(context.reader, "prepare_columns", None)
+            if callable(prepare):
+                xy = sleeves_df[["X", "Y"]].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+                matches = context.indexer.find_columns(xy)
+                columns = {(match.i, match.j) for match in matches if match is not None}
+                _log(log_callback, f"Reading {len(columns)} columns: {context.label}")
+                prepare(columns, [prop.uuid for prop in context.properties])
         _log(log_callback, f"Writing output: {output_path}")
 
         with exporter_cls(output_path, self.output_columns()) as exporter:
@@ -321,7 +329,10 @@ class MultiModelPropertyExtractor:
 
         rows = []
         skipped_inactive_cells = 0
-        depth_segments = _union_depth_segments([column for column in model_columns if column is not None])
+        depth_segments = _union_depth_segments(
+            [column for column in model_columns if column is not None],
+            preserve_interfaces=any(getattr(ctx.reader, "backend", "") == "tnavigator" for ctx in self.contexts),
+        )
         for segment_index, (target_top, target_base) in enumerate(depth_segments, start=1):
             geometry_source = _geometry_source_for_segment(model_columns, target_top, target_base)
             active_values = [
@@ -837,12 +848,14 @@ def _build_depth_index(geometry: dict[str, list[float]]) -> DepthIndex:
     return DepthIndex(lows=lows, highs=highs, centers=centers, order=order, median_height=median_height)
 
 
-def _union_depth_segments(columns: list[LoadedColumn]) -> list[tuple[float, float]]:
+def _union_depth_segments(
+    columns: list[LoadedColumn], *, preserve_interfaces: bool = False
+) -> list[tuple[float, float]]:
     boundaries: list[float] = []
     for column in columns:
         boundaries.extend(float(value) for value in column.geometry["TVD_top"])
         boundaries.extend(float(value) for value in column.geometry["TVD_base"])
-    unique_boundaries = _merge_depth_boundaries(boundaries)
+    unique_boundaries = _merge_depth_boundaries(boundaries, preserve_interfaces=preserve_interfaces)
     return [
         (float(top), float(base))
         for top, base in zip(unique_boundaries, unique_boundaries[1:], strict=False)
@@ -850,7 +863,7 @@ def _union_depth_segments(columns: list[LoadedColumn]) -> list[tuple[float, floa
     ]
 
 
-def _merge_depth_boundaries(boundaries: list[float]) -> list[float]:
+def _merge_depth_boundaries(boundaries: list[float], *, preserve_interfaces: bool = False) -> list[float]:
     finite = sorted(value for value in boundaries if pd.notna(value))
     if not finite:
         return []
@@ -861,7 +874,11 @@ def _merge_depth_boundaries(boundaries: list[float]) -> list[float]:
             clusters[-1].append(value)
         else:
             clusters.append([value])
-    return [round(sum(cluster) / len(cluster), 6) for cluster in clusters]
+    # Rounding an exact interface creates a spurious overlap with its neighbour.
+    return [
+        cluster[0] if preserve_interfaces and cluster[0] == cluster[-1] else round(sum(cluster) / len(cluster), 6)
+        for cluster in clusters
+    ]
 
 
 def _geometry_source_for_segment(

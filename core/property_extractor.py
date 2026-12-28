@@ -306,7 +306,7 @@ def transform_property_value(prop: PropertyInfo, value: object) -> object:
 
 
 def is_perm_property(prop: PropertyInfo) -> bool:
-    return "perm" in prop.title.lower()
+    return "perm" in prop.title.lower() and not prop.uuid.startswith("tnav:")
 
 
 def _is_blank_property_value(value: object) -> bool:

@@ -291,10 +291,10 @@ function renderModels() {
   state.models.forEach((model, index) => {
     const grids = Array.isArray(model.internalGrids) ? model.internalGrids : [];
     const selectedGrid = grids.find(grid => grid.uuid === model.gridUuid) || null;
-    const projectSummary = `${grids.length} Petrel models, ${Number(model.propertyCount || 0)} properties in project`;
+    const projectSummary = `${grids.length} grids, ${Number(model.propertyCount || 0)} properties in project`;
     const gridSelect = model.path && grids.length > 1 ? `
       <select class="model-grid-select" data-model-grid="${index}" title="${escapeHtml(selectedGrid ? `${gridTooltip(selectedGrid)}\n${projectSummary}` : projectSummary)}">
-        <option value="" ${model.gridUuid ? '' : 'selected'}>Select Petrel model</option>
+        <option value="" ${model.gridUuid ? '' : 'selected'}>Select grid</option>
         ${grids.map(grid => `<option value="${escapeHtml(grid.uuid)}" title="${escapeHtml(gridTooltip(grid))}" ${grid.uuid === model.gridUuid ? 'selected' : ''}>${escapeHtml(gridLabel(grid))}</option>`).join('')}
       </select>
     ` : '';
@@ -302,7 +302,7 @@ function renderModels() {
     card.className = `model-card${gridSelect ? ' has-grid-select' : ''}`;
     card.innerHTML = `
       <div class="model-badge" data-model-color="${escapeHtml(model.label)}">${model.label}</div>
-      <input class="model-path" type="text" readonly value="${escapeHtml(basename(model.path))}" data-model-path="${index}" title="${escapeHtml(model.path)}" placeholder="Select .pet, .epc, Rescue .bin, or folder">
+      <input class="model-path" type="text" readonly value="${escapeHtml(basename(model.path))}" data-model-path="${index}" title="${escapeHtml(model.path)}" placeholder="Select .snp, .pet, .epc, Rescue .bin, or folder">
       ${gridSelect}
       <label class="model-offset" title="Depth shift, m"><span>Δz</span><input type="number" step="0.1" value="${model.depthOffset}" data-model-offset="${index}"></label>
       <button class="icon-button" data-model-browse="${index}" type="button" title="Select model">...</button>
@@ -404,7 +404,7 @@ async function inspectModelSource(index) {
 }
 
 function gridLabel(grid) {
-  const title = grid.title || grid.uuid || 'Petrel model';
+  const title = grid.title || grid.uuid || 'grid';
   const shape = [grid.ni, grid.nj, grid.nk].every(value => value) ? ` · ${grid.ni}×${grid.nj}×${grid.nk}` : '';
   return `${title}${shape} · ${gridPropertyCount(grid)} props`;
 }
@@ -477,8 +477,8 @@ async function loadModels() {
       if (model) {
         if (loaded.path) model.path = loaded.path;
         loaded.gridUuid = loaded.gridUuid || model.gridUuid || '';
-        if (Array.isArray(loaded.grids)) model.internalGrids = loaded.grids;
-        model.propertyCount = Number(loaded.propertyCount || model.propertyCount || 0);
+        if (loaded.backend !== "tnavigator" && Array.isArray(loaded.grids)) model.internalGrids = loaded.grids;
+        if (loaded.backend !== "tnavigator") model.propertyCount = Number(loaded.propertyCount || model.propertyCount || 0);
       }
     });
     pruneSectionHorizonSelections();
@@ -1433,7 +1433,7 @@ function renderProperties() {
     root.appendChild(block);
   });
   if (!root.children.length) {
-    root.innerHTML = '<div class="property-empty">No properties in the selected internal model. Select another Petrel model above.</div>';
+    root.innerHTML = '<div class="property-empty">No properties in the selected internal model. Select another grid above.</div>';
   }
   updatePropertyModelCounts();
   root.querySelectorAll('[data-property]').forEach(input => {
@@ -1590,17 +1590,45 @@ function renderSectionHorizons() {
     });
     return;
   }
+  const expanded = new Set(Array.from(root.querySelectorAll('details[open]'), item => item.dataset.group));
   const options = sectionHorizonOptions();
   field.hidden = !options.length;
   root.innerHTML = '';
   if (!options.length) return;
   const key = sectionHorizonSelectionKey();
   const selected = new Set(state.sectionSelectedHorizons[key] || []);
+  const profiles = new Map((state.sectionResult?.horizons || []).map(h => [h.uuid, h]));
+  const groups = new Map();
   options.forEach(option => {
+    let container = root;
+    if (option.group) {
+      if (!groups.has(option.group)) {
+        const details = document.createElement('details');
+        details.dataset.group = option.group;
+        details.open = expanded.has(option.group) || (!groups.size && !expanded.size);
+        const summary = document.createElement('summary');
+        summary.textContent = option.group;
+        details.appendChild(summary);
+        groups.set(option.group, details);
+        root.appendChild(details);
+      }
+      container = groups.get(option.group);
+      if (selected.has(option.value)) container.open = true;
+    }
     const label = document.createElement('label');
     label.className = 'section-horizon-item';
     label.innerHTML = `<input type="checkbox" value="${escapeHtml(option.value)}" ${selected.has(option.value) ? 'checked' : ''}><span>${escapeHtml(option.label)}</span>`;
-    root.appendChild(label);
+    const profile = profiles.get(option.value);
+    if (profile?.intersections) {
+      const note = document.createElement('small');
+      note.className = 'surface-crossings';
+      note.textContent = profile.intersections.map(hit =>
+        [hit.md == null ? '' : `MD ${hit.md.toFixed(2)} m`, `TVDSS ${hit.tvdss.toFixed(2)} m`]
+          .filter(Boolean).join(' · ')
+      ).join('\n') || (profile.points.length ? 'No sampled crossing' : 'No coverage');
+      label.appendChild(note);
+    }
+    container.appendChild(label);
   });
   root.querySelectorAll('input').forEach(input => {
     input.addEventListener('change', () => {
@@ -1628,12 +1656,15 @@ function sectionHorizonOptions() {
   const seen = new Set();
   for (const model of state.loadedModels || []) {
     for (const horizon of model.namedHorizons || []) {
-      const key = normalizeLookupTextSafe(horizon.title) || sectionHorizonValue(model, horizon);
+      const group = horizon.folder_path?.length ? [model.label, ...horizon.folder_path].join(' / ') : '';
+      const key = group ? sectionHorizonValue(model, horizon)
+        : normalizeLookupTextSafe(horizon.title) || sectionHorizonValue(model, horizon);
       if (seen.has(key)) continue;
       seen.add(key);
       options.push({
         value: sectionHorizonValue(model, horizon),
         label: horizon.title,
+        group,
         model,
         horizon
       });
@@ -4415,13 +4446,25 @@ function drawSectionMeshHorizons(ctx, frame, mesh) {
   ctx.textBaseline = 'bottom';
   horizons.forEach((horizon, index) => {
     const color = palette[index % palette.length];
-    const points = horizon.points
-      .filter(point => point.x >= mesh.xMin && point.x <= mesh.xMax && point.depth >= mesh.yMin && point.depth <= mesh.yMax)
-      .map(point => sectionMeshToScreen(point.x, point.depth, frame, mesh));
-    if (points.length < 2) return;
-    drawPolyline(ctx, points, '#ffffff', 5, 0.9);
-    drawPolyline(ctx, points, color, 2.2, 1);
-    const labelPoint = points[points.length - 1];
+    let segment = [];
+    let labelPoint;
+    const stroke = () => {
+      if (segment.length > 1) {
+        drawPolyline(ctx, segment, '#ffffff', 5, 0.9);
+        drawPolyline(ctx, segment, color, 2.2, 1);
+      }
+      segment = [];
+    };
+    horizon.points.forEach((point, i, all) => {
+      if (i && point.station - all[i - 1].station > 1) stroke();
+      const pixel = sectionMeshToScreen(point.x, point.depth, frame, mesh);
+      segment.push(pixel);
+      if (point.x >= mesh.xMin && point.x <= mesh.xMax && point.depth >= mesh.yMin && point.depth <= mesh.yMax) {
+        labelPoint = pixel;
+      }
+    });
+    stroke();
+    if (!labelPoint) return;
     ctx.lineWidth = 3;
     ctx.strokeStyle = '#ffffff';
     ctx.strokeText(horizon.title, labelPoint.x - 5, labelPoint.y - 3);
