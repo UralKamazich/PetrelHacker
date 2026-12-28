@@ -103,6 +103,8 @@ Every panel has a `?` button with a detailed guide (`electron/renderer/help.js`)
 
 ## Metrics
 
+`HGROSS_TOTAL` and `HGROSS_LOCAL` are recalculated from the absolute difference
+between the current top and bottom picks in TVDSS. Missing pairs give blanks.
 Intervals per sleeve (from the boundaries table): `Total` (formerly `Global`),
 `Local`, `Total_pm<N>m`, `TopTotal_m<N>m`, `BotTotal_p<N>m`, and barrier
 intervals `TopBarrier`, `BotBarrier`, `LocalBarriers`. `N` is the clay window
@@ -121,7 +123,11 @@ barrier thickness after these rules. Metrics are always calculated, even when
 intervals coincide. Stress contrasts (Shmin): `SC_<Local|Total>_<Top|Bot>_<variant>`
 = barrier NonNet statistic − pay Net statistic for the variants `MinMax`,
 `MinStarMaxStar`, `MinStarMedian`, `MedianMedian`; `SC_*_Asym_*` = bottom − top;
-`SCxH_Local_*` = contrast × barrier window thickness. The `Total` set compares
+`SCxH_Local_*` = contrast × full marked thickness for an internal barrier or
+contrast × 50 m for `seal` and `seal_total`. Shmin statistics still use the
+configured clay and barrier windows. `SC_Local_MIN` and `SCxH_Local_MIN` take
+independent minima of the available MinStarMaxStar sides, blank if both are
+missing. The `Total` set compares
 Total with the clays `TopTotal_m<N>m` / `BotTotal_p<N>m`. Merge warns when Shmin
 is in different units in the files (MPa vs atm). Each interval also as `_Net` and
 `_NonNet` (net by lithology codes, else NTG > 0, else PORO > 0). Column names:

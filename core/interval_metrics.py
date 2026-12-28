@@ -101,6 +101,11 @@ BARRIER_KIND_COLUMNS = {"TopBarrier": "BARRIER_TOP_KIND", "BotBarrier": "BARRIER
 # Internal barrier thickness after the tolerance rules (0 = no internal barrier).
 BARRIER_THICKNESS_COLUMNS = {"TopBarrier": "BARRIER_TOP_LOCAL", "BotBarrier": "BARRIER_BOT_LOCAL"}
 SEAL_ADJACENCY_METERS = 1.0
+SEAL_STRENGTH_HEIGHT_M = 50.0
+PROFILE_COLUMNS = (
+    "Eff_est", "H_Total", "H_Local", "SC_Top", "SC_Bot",
+    "HasTop", "HasBot", "LogH_Top", "LogH_Bot",
+)
 # Distances in this window are reported for review: the decision depends on a fraction of a metre.
 SEAL_BORDERLINE_WINDOW = (SEAL_ADJACENCY_METERS - 0.5, SEAL_ADJACENCY_METERS + 2.0)
 BARRIER_INTERVAL_NAMES = ("LocalBarriers", "TopBarrier", "BotBarrier")
@@ -212,6 +217,12 @@ def calculate_interval_metrics(
         return IntervalMetricResult(rows=[], warnings=validation_warnings)
     warnings: list[str] = []
 
+    # Gross thickness follows the current picks even when the frac-list contains older values.
+    for scope in ("TOTAL", "LOCAL"):
+        top = _numeric(intervals[f"TVDSS_TOP_{scope}"])
+        base = _numeric(intervals[f"TVDSS_BOT_{scope}"])
+        intervals[f"HGROSS_{scope}"] = (base - top).abs()
+
     extracted["WellKey"] = extracted["Well"].map(_normalize_value)
     extracted["PortKey"] = extracted["Port"].map(_normalize_value)
     intervals["WellKey"] = intervals["Well"].map(_normalize_value)
@@ -255,6 +266,7 @@ def calculate_interval_metrics(
             cells = _cells_by_xy(interval, xy_grouped)
         if cells is None:
             missing_cells.append((well, port))
+            _add_profile_metrics(row, None)
             rows.append(row)
             continue
 
@@ -293,7 +305,7 @@ def calculate_interval_metrics(
             interval_sets[f"{name}_Net"] = net_cells
             interval_sets[f"{name}_NonNet"] = _non_net_cells(interval_cells, net_cells)
 
-        _add_stress_contrasts(row, interval_sets, settings.shmin_column, contrast_scopes)
+        _add_stress_contrasts(row, interval_sets, settings.shmin_column, barrier_sides, contrast_scopes)
 
         base_keys = set(row)
         for suffix in metric_suffixes:
@@ -314,6 +326,14 @@ def calculate_interval_metrics(
             _add_property_metrics(row, interval_sets.get(suffix, cells.iloc[0:0]), suffix, property_columns, metric_keys)
         _blank_unavailable_metrics(row, base_keys, unavailable_suffixes)
 
+        porosity = row.get("PORO_avg_Local_Net")
+        if porosity is None:
+            # The compact profile is independent of the detailed statistics selected for export.
+            local_net = interval_sets["Local_Net"]
+            values = _optional_numeric(local_net, settings.poro_column)
+            if values is not None:
+                porosity = _mean(values, _metric_heights(local_net))
+        _add_profile_metrics(row, porosity)
         rows.append(row)
         if progress_callback:
             progress_callback(interval_index, total_intervals)
@@ -343,6 +363,12 @@ class BarrierSide:
     gap: float | None  # Local boundary -> Total boundary, outwards
     mark_thickness: float | None  # Local boundary -> TB/BB mark, outwards
     reason: str | None  # notice for review: none / no_mark / zeroed / borderline / zero
+
+    @property
+    def strength_height(self) -> float | None:
+        if self.kind in ("seal", "seal_total"):
+            return SEAL_STRENGTH_HEIGHT_M
+        return self.internal if self.kind == "interlayer" else None
 
     def notice(self, well: str, port: str) -> dict:
         return {
@@ -486,13 +512,14 @@ def _add_stress_contrasts(
     row: dict,
     interval_sets: dict[str, pd.DataFrame],
     shmin_column: str | None,
+    barrier_sides: list[BarrierSide],
     scopes: tuple[tuple[str, str, str, str, bool], ...] | None = None,
 ) -> None:
     """Shmin contrasts between the pay (Net cells) and the barriers (NonNet cells) above and below.
 
     SC_<scope>_Top|Bot_<variant> = stat(barrier NonNet) - stat(pay Net); > 0 means the barrier holds.
     SC_<scope>_Asym_<variant> = Bot - Top; > 0 means the fracture tends to grow upwards.
-    SCxH_Local_Top|Bot_<variant> = contrast x thickness of the barrier window (barrier strength).
+    SCxH uses full interlayer thickness or a fixed seal height, independent of the Shmin window.
     Columns are always written (empty when Shmin or the cells are missing) to keep the file layout stable.
     """
     statistics = {
@@ -511,11 +538,8 @@ def _add_stress_contrasts(
         result = statistics[name](values)
         return None if result == "" else float(result)
 
+    heights = {barrier.name: barrier.strength_height for barrier in barrier_sides}
     for scope, pay, top, bottom, with_strength in scopes or stress_contrast_scopes():
-        thickness = {
-            "Top": _sum(_metric_heights(interval_sets[top])) if top in interval_sets else 0.0,
-            "Bot": _sum(_metric_heights(interval_sets[bottom])) if bottom in interval_sets else 0.0,
-        }
         for variant, pay_stat, barrier_stat in STRESS_CONTRAST_VARIANTS:
             pay_value = stat(f"{pay}_Net", pay_stat)
             contrasts = {}
@@ -527,9 +551,14 @@ def _add_stress_contrasts(
             asymmetry = None if contrasts["Top"] is None or contrasts["Bot"] is None else contrasts["Bot"] - contrasts["Top"]
             row[f"SC_{scope}_Asym_{variant}"] = "" if asymmetry is None else asymmetry
             if with_strength:
-                for side in ("Top", "Bot"):
+                for side, barrier in (("Top", top), ("Bot", bottom)):
                     contrast = contrasts[side]
-                    row[f"SCxH_{scope}_{side}_{variant}"] = "" if contrast is None else contrast * thickness[side]
+                    height = heights[barrier]
+                    row[f"SCxH_{scope}_{side}_{variant}"] = "" if contrast is None or height is None else contrast * height
+                if variant == "MinStarMaxStar":
+                    for prefix in ("SC", "SCxH"):
+                        values = (row[f"{prefix}_{scope}_{side}_{variant}"] for side in ("Top", "Bot"))
+                        row[f"{prefix}_{scope}_MIN"] = min((v for v in values if v != ""), default="")
 
 
 def _blank_unavailable_metrics(row: dict, base_keys: set[str], unavailable_suffixes: set[str]) -> None:
@@ -541,8 +570,36 @@ def _blank_unavailable_metrics(row: dict, base_keys: set[str], unavailable_suffi
             row[key] = ""
 
 
+def _estimated_efficiency(porosity: float | str | None) -> int | str:
+    if porosity is None or porosity == "" or not 0 <= porosity <= 1:
+        return ""
+    # Guard against round-off when averaging values exactly on a bin boundary.
+    for upper, efficiency in ((0.149, 75), (0.156, 60), (0.160, 55)):
+        if porosity <= upper or math.isclose(porosity, upper, rel_tol=0, abs_tol=1e-12):
+            return efficiency
+    return 45
+
+
+def _add_profile_metrics(row: dict, porosity: float | str | None) -> None:
+    profile = {
+        "Eff_est": _estimated_efficiency(porosity),
+        "H_Total": row["HGROSS_TOTAL"],
+        "H_Local": row["HGROSS_LOCAL"],
+    }
+    for side in ("Top", "Bot"):
+        height = row[f"BARRIER_{side.upper()}_LOCAL"]
+        profile[f"SC_{side}"] = row.get(f"SC_Local_{side}_MinStarMaxStar", "")
+        profile[f"Has{side}"] = int(height > 0) if height != "" else ""
+        profile[f"LogH_{side}"] = math.log1p(height) if height != "" else ""
+    row.update((key, profile[key]) for key in PROFILE_COLUMNS)
+
+
 def write_interval_metrics_xlsx(result: IntervalMetricResult, output_path: str | Path) -> None:
-    export_xlsx(pd.DataFrame(result.rows), output_path)
+    frame = pd.DataFrame(result.rows)
+    # A missing first well may introduce the detailed metric columns on later rows.
+    columns = [name for name in frame if name not in PROFILE_COLUMNS]
+    columns.extend(name for name in PROFILE_COLUMNS if name in frame)
+    export_xlsx(frame[columns], output_path)
 
 
 def write_interval_metrics_description(
@@ -589,6 +646,7 @@ def write_interval_metrics_description(
         "ИНТЕРВАЛЫ",
         "Total: TVDSS_TOP_TOTAL ... TVDSS_BOT_TOTAL (весь пласт; раньше назывался Global).",
         "Local: TVDSS_TOP_LOCAL ... TVDSS_BOT_LOCAL (может совпадать с Total, если пласт монолитный).",
+        "HGROSS_TOTAL и HGROSS_LOCAL пересчитываются по модулю разности TVDSS подошвы и кровли. Без пары границ поле пустое.",
         f"Total_pm{clay_label}m: от TVDSS_TOP_TOTAL - {clay_label} м до TVDSS_BOT_TOTAL + {clay_label} м.",
         f"TopTotal_m{clay_label}m: от TVDSS_TOP_TOTAL - {clay_label} м до TVDSS_TOP_TOTAL.",
         f"BotTotal_p{clay_label}m: от TVDSS_BOT_TOTAL до TVDSS_BOT_TOTAL + {clay_label} м.",
@@ -616,7 +674,10 @@ def write_interval_metrics_description(
         "Варианты (пласт / барьер): MinMax — min / max; MinStarMaxStar — min* / max*; MinStarMedian — min* / медиана;",
         "        MedianMedian — медиана / медиана. min*/max* — среднее нижних/верхних 10% после удаления выбросов (1.5 IQR).",
         "SC_<набор>_Asym_<вариант> = контраст снизу - контраст сверху; > 0 — трещина склонна расти вверх.",
-        "SCxH_Local_Top|Bot_<вариант> = контраст x мощность окна барьера — прочность барьера.",
+        "SCxH_Local_Top|Bot_<вариант> = контраст Shmin × H для соответствующей стороны.",
+        f"H для interlayer равна полной мощности по меткам, для seal и seal_total принята равной {SEAL_STRENGTH_HEIGHT_M:g} м.",
+        "Окна глины и барьера задают интервалы статистики Shmin и не ограничивают H.",
+        "SC_Local_MIN и SCxH_Local_MIN — минимумы по доступным сторонам для MinStarMaxStar. Если обе пусты, минимум пуст.",
         "Если в пласте нет ячеек Net или в барьере нет ячеек NonNet, контраст пустой.",
         "Для каждого интервала также рассчитываются выборки Net и NonNet.",
         "У граничных ячеек учитывается только фактическая мощность пересечения с интервалом (h).",
@@ -629,6 +690,18 @@ def write_interval_metrics_description(
         "Для этого варианта внутренний NTG принимается равным 1 при PORO > 0 и 0 во всех остальных случаях.",
         "Если нет литологии, NTG и PORO, все ячейки считаются Net; это отражается в предупреждениях.",
         "NonNet = ячейки интервала, не вошедшие в Net.",
+        "",
+        "ПРИЗНАКИ ПРОФИЛЯ МУФТЫ",
+        "Eff_est (%) — эмпирическая оценка эффективности на замещении по PORO_avg_Local_Net.",
+        "Пористость в долях единицы, средняя по мощности ячеек коллектора в Local.",
+        "До 14,9% включительно: 75; свыше 14,9% до 15,6% включительно: 60;",
+        "свыше 15,6% до 16% включительно: 55; свыше 16%: 45. Без пористости поле пустое.",
+        "Шкала получена на выборке Уренгойского НГКМ (3А, 5А, 6А), не заменяет фактический замер.",
+        "H_Total и H_Local (м) = HGROSS_TOTAL и HGROSS_LOCAL.",
+        "SC_Top и SC_Bot = SC_Local_Top_MinStarMaxStar и SC_Local_Bot_MinStarMaxStar в единицах Shmin.",
+        "HasTop и HasBot = 1 при положительной мощности внутренней перемычки, иначе 0.",
+        "LogH_Top и LogH_Bot = ln(1 + h), где h — BARRIER_TOP_LOCAL или BARRIER_BOT_LOCAL в метрах.",
+        "Для внешней глины h = 0. При неизвестной мощности соответствующие признаки пустые.",
         "",
         "ВЫБРАННЫЕ ФОРМУЛЫ",
     ]
@@ -743,6 +816,10 @@ def _interval_base_row(interval: pd.Series) -> dict:
 
 
 def _is_computed_metric_column(column: str) -> bool:
+    if column in PROFILE_COLUMNS:
+        return True
+    if column in {"SC_Local_MIN", "SCxH_Local_MIN"}:
+        return True
     if column in WINDOW_COLUMNS.values():
         return True
     if re.match(r"^SC(?:xH)?_(?:Local|Total)_(?:Top|Bot|Asym)_[A-Za-z]+$", column):

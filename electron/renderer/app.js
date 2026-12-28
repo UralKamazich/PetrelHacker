@@ -221,9 +221,12 @@ function bindActions() {
   ['metrics-lithology', 'metrics-poro', 'metrics-ntg', 'metrics-extracted'].forEach(id => $(id).addEventListener('change', refreshLithologyAdvice));
   $('reservoir-values').addEventListener('input', renderLithologyAdvice);
   $('lith-advice').addEventListener('click', applyLithologyAdvice);
-  $('browse-curve-path').addEventListener('click', async () => setPath('curve-path', await pickTable('curve-table')));
+  $('browse-curve-path').addEventListener('click', async () => { setPath('curve-path', await pickTable('curve-table')); updateCurveShiftNote(); });
   $('load-curve-table').addEventListener('click', loadCurveTable);
   $('draw-curves').addEventListener('click', drawCurves);
+  $('save-curve-shift').addEventListener('click', saveCurveShift);
+  ['curve-shift-same-model', 'curve-shift-whole-well'].forEach(id => $(id).addEventListener('change', saveState));
+  $('curve-path').addEventListener('change', updateCurveShiftNote);
   $('section-source-workspace').addEventListener('click', () => setSectionSource('workspace'));
   $('section-source-models').addEventListener('click', () => setSectionSource('models'));
   $('browse-section-workspace').addEventListener('click', browseSectionWorkspace);
@@ -2644,6 +2647,78 @@ function handleCurveNavigationKey(event) {
   if (target && (target.tagName === 'TEXTAREA' || (target.tagName === 'INPUT' && target.type !== 'checkbox'))) return;
   event.preventDefault();
   navigateCurveStage(event.key === 'ArrowRight' ? 1 : -1).catch(fail);
+}
+
+// ---- Curves page: save depth shifts into a working copy of the extracted table ----
+
+function curveShiftCopyName(path) {
+  const name = basename(path);
+  const stem = stripExtension(name);
+  if (stem.endsWith('_shifted')) return name;
+  return `${stem}_shifted${name.slice(stem.length)}`;
+}
+
+function updateCurveShiftNote() {
+  const path = $('curve-path').value.trim();
+  const note = $('curve-shift-note');
+  if (!note) return;
+  note.textContent = path ? `Shifts are saved to ${curveShiftCopyName(path)}` : '';
+}
+
+function requestedCurveShifts() {
+  const shifts = {};
+  for (let index = 1; index <= 4; index += 1) {
+    const column = $(`curve-channel-${index}`) && $(`curve-channel-${index}`).value;
+    const shift = Number($(`curve-shift-${index}`) && $(`curve-shift-${index}`).value);
+    if (column && Number.isFinite(shift) && shift !== 0) shifts[column] = shift;
+  }
+  return shifts;
+}
+
+async function saveCurveShift() {
+  const path = $('curve-path').value.trim();
+  const well = $('curve-well').value;
+  const port = $('curve-port').value;
+  const wholeWell = $('curve-shift-whole-well').checked;
+  const sameModel = $('curve-shift-same-model').checked;
+  try {
+    if (!path) throw new Error('Select extracted table first.');
+    if (!well || (!wholeWell && !port)) throw new Error('Select well and port.');
+    const shifts = requestedCurveShifts();
+    if (!Object.keys(shifts).length) throw new Error('Enter a non-zero shift for at least one channel.');
+    const target = wholeWell ? `${well}, all ports` : `${well} / ${port}`;
+    const list = Object.entries(shifts).map(([column, shift]) => `${column}: ${shift > 0 ? '+' : ''}${shift} m`).join('\n');
+    const confirmed = await window.petrel.confirm(i18nDialogOptions({
+      title: 'Save depth shift',
+      message: `Shift channels for ${target}?`,
+      detail: `${list}\n\n${sameModel ? 'Channels of the same model are shifted too.' : 'Only these channels are shifted.'}\n\nSaved to ${curveShiftCopyName(path)}; the source table is not changed.`,
+      confirmLabel: 'Save shift'
+    }));
+    if (!confirmed) return;
+    setBusy('Saving shift', target);
+    const result = await window.petrel.run('save-curve-shift', {
+      sourcePath: path,
+      well,
+      port,
+      scope: wholeWell ? 'well' : 'port',
+      sameModel,
+      shifts
+    });
+    $('curve-path').value = result.outputPath;
+    for (let index = 1; index <= 4; index += 1) {
+      if ($(`curve-shift-${index}`)) $(`curve-shift-${index}`).value = '0';
+    }
+    state.curveRowCache.clear();
+    updateCurveShiftNote();
+    saveState();
+    const channels = Object.entries(result.channels || {}).map(([column, shift]) => `${column} ${shift > 0 ? '+' : ''}${shift} m`).join(', ');
+    appendLog(`Shift saved to ${result.outputPath}: ${channels}`);
+    (result.sleeves || []).forEach(sleeve => appendLog(`  ${sleeve.well} / ${sleeve.port}: ${sleeve.rowsBefore} -> ${sleeve.rowsAfter} rows`));
+    await drawCurves();
+    setReady(`Shift saved: ${target} → ${basename(result.outputPath)}`);
+  } catch (error) {
+    fail(error);
+  }
 }
 
 function selectedCurveColumns() {
@@ -5977,6 +6052,8 @@ function saveState() {
     mergeOutput: $('merge-output').value,
     mergeSourceColumn: $('merge-source-column').checked,
     curvePath: $('curve-path').value,
+    curveShiftSameModel: $('curve-shift-same-model').checked,
+    curveShiftWholeWell: $('curve-shift-whole-well').checked,
     curveSettings: state.curveSettings,
     sectionWellNameMap: state.sectionWellNameMap,
     wellAssignments: state.wellAssignments,
@@ -6046,6 +6123,9 @@ function restoreState() {
     $('metrics-output').value = basename(data.metricsOutput || '');
     syncMetricsOutputFilename();
     $('curve-path').value = data.curvePath || '';
+    if (data.curveShiftSameModel !== undefined) $('curve-shift-same-model').checked = Boolean(data.curveShiftSameModel);
+    if (data.curveShiftWholeWell !== undefined) $('curve-shift-whole-well').checked = Boolean(data.curveShiftWholeWell);
+    updateCurveShiftNote();
     applySavedCurveRanges();
     if (data.sectionStep) $('section-step').value = data.sectionStep;
     if (data.sectionAxis) $('section-axis').value = data.sectionAxis;

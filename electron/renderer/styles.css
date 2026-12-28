@@ -1862,3 +1862,24 @@ select {
   margin-top: 6px;
   color: var(--muted);
 }
+
+/* Curves page: save depth shift */
+.curve-shift-save {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.curve-shift-save .soft-button {
+  margin-left: auto;
+}
+
+.curve-shift-note {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--muted);
+}

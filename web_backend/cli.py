@@ -15,10 +15,12 @@ import sys
 import traceback
 from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
 
-from core.exporter import default_extraction_output_path
+from core.exporter import default_extraction_output_path, export_xlsx
 from core.interval_metrics import (
+    BASE_EXTRACTION_COLUMNS,
     DEFAULT_METRIC_KEYS,
     INTERVAL_BUFFER_METERS,
     IntervalMetricSettings,
@@ -54,6 +56,7 @@ from core.section_workspace import (
 )
 from core.table_io import read_table, read_table_headers
 from core.table_merge import MergeInput, file_labels, merge_tables, write_merged_table
+from core.curve_shift import channel_columns, is_channel_column, same_grid_channels, shift_sleeve
 from core.trajectory_analysis import analyze_trajectory, interpolate_trajectory_xy
 
 
@@ -77,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
             "metrics",
             "merge-tables",
             "lithology-codes",
+            "save-curve-shift",
             "curve-data",
             "curve-data-batch",
             "well-trajectories",
@@ -109,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             "metrics": metrics,
             "merge-tables": merge_tables_command,
             "lithology-codes": lithology_codes,
+            "save-curve-shift": save_curve_shift,
             "curve-data": curve_data,
             "curve-data-batch": curve_data_batch,
             "well-trajectories": well_trajectories,
@@ -592,6 +597,135 @@ def _window_meters(value: object, label: str) -> float:
     return number
 
 
+SHIFTED_TABLE_SUFFIX = "_shifted"
+
+
+def shifted_table_path(source: str | Path) -> Path:
+    """Working copy for depth shifts: <name>_shifted.<ext> next to the source (or the source itself)."""
+    path = Path(source)
+    if path.stem.endswith(SHIFTED_TABLE_SUFFIX):
+        return path
+    return path.with_name(f"{path.stem}{SHIFTED_TABLE_SUFFIX}{path.suffix}")
+
+
+def save_curve_shift(payload: JsonDict) -> None:
+    """Shift channels of a sleeve (or of all ports of a well) and save into the working copy.
+
+    The first save copies the source table to <name>_shifted.xlsx; later saves update the
+    same copy. Shifts are relative to the data currently in the copy (what the Curves page
+    shows) and are logged with their running totals in <copy>.shifts.json.
+    """
+    source = Path(str(payload.get("sourcePath", "")).strip()).expanduser()
+    if not str(source) or not source.exists():
+        raise ValueError("Select the extracted table on the Curves page first.")
+    output = Path(str(payload.get("outputPath") or "").strip() or shifted_table_path(source)).expanduser()
+    well = str(payload.get("well") or "").strip()
+    port = str(payload.get("port") or "").strip()
+    if not well:
+        raise ValueError("Select a well.")
+    scope = "well" if str(payload.get("scope") or "port") == "well" else "port"
+    if scope == "port" and not port:
+        raise ValueError("Select a port.")
+    requested = {}
+    for column, value in (payload.get("shifts") or {}).items():
+        dz = _to_float(value, 0.0)
+        if dz and math.isfinite(dz):
+            requested[str(column)] = dz
+    if not requested:
+        raise ValueError("Enter a non-zero shift for at least one channel.")
+
+    created = not output.exists()
+    base = output if output.exists() else source
+    _emit("log", message=f"Reading {base.name}...")
+    df = _deduplicate_columns(_read_table_via_cache(base)).reset_index(drop=True)
+    missing = [column for column in requested if column not in df.columns]
+    if missing:
+        raise ValueError(f"Columns not found in the table: {', '.join(missing)}.")
+    _emit("progress", value=30)
+
+    well_keys = df["Well"].map(_normalize_value)
+    port_keys = df["Port"].map(_normalize_value)
+    target = well_keys == _normalize_value(well)
+    if scope == "port":
+        target &= port_keys == _normalize_value(port)
+    if not target.any():
+        raise ValueError(f"No rows for {well}{'' if scope == 'well' else f' / {port}'} in {base.name}.")
+
+    columns = [str(column) for column in df.columns]
+    base_columns = set(BASE_EXTRACTION_COLUMNS) | set(INTERVAL_BOUNDARY_COLUMNS)
+    candidates = [column for column in columns if is_channel_column(column, columns, base_columns)]
+    order = pd.Series(np.arange(len(df), dtype=float), index=df.index)
+    pieces = [df[~target].assign(_order=order[~target])]
+    sleeves = []
+    applied_all: dict[str, float] = {}
+    for (well_key, port_key), rows in df[target].groupby([well_keys[target], port_keys[target]], sort=False):
+        shifts = dict(requested)
+        if bool(payload.get("sameModel", True)):
+            for column, dz in requested.items():
+                for other in same_grid_channels(rows, column, candidates):
+                    shifts.setdefault(other, dz)
+        expanded = {
+            name: dz for column, dz in shifts.items() for name in channel_columns(columns, column)
+        }
+        shifted = shift_sleeve(rows, expanded)
+        start = float(order[rows.index].min())
+        shifted["_order"] = start + np.arange(len(shifted)) / (len(shifted) + 1.0)
+        pieces.append(shifted)
+        applied_all.update(shifts)
+        sleeves.append(
+            {
+                "well": str(rows["Well"].iloc[0]),
+                "port": str(rows["Port"].iloc[0]),
+                "rowsBefore": int(len(rows)),
+                "rowsAfter": int(len(shifted)),
+                "shifts": shifts,
+            }
+        )
+    result = pd.concat(pieces, ignore_index=True).sort_values("_order", kind="stable").drop(columns="_order")
+    result = result[columns].reset_index(drop=True)
+    _emit("progress", value=55)
+
+    _emit("log", message=f"Writing {output.name}...")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output.with_name(f".{output.stem}.{os.getpid()}.tmp{output.suffix}")
+    try:
+        if output.suffix.lower() == ".csv":
+            result.to_csv(temporary, index=False)
+        else:
+            export_xlsx(result, temporary)
+        os.replace(temporary, output)
+    finally:
+        temporary.unlink(missing_ok=True)
+    _emit("progress", value=85)
+    _write_curve_table_cache(output, result)
+
+    log_path = output.with_name(f"{output.stem}.shifts.json")
+    try:
+        log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.exists() else {}
+    except (OSError, ValueError):
+        log = {}
+    log.setdefault("source", str(source if created else log.get("source") or source))
+    log.setdefault("entries", [])
+    totals = log.setdefault("totals", {})
+    stamp = datetime.now().isoformat(timespec="seconds")
+    for sleeve in sleeves:
+        log["entries"].append({"time": stamp, **sleeve})
+        key = f"{sleeve['well']} / {sleeve['port']}"
+        sleeve_totals = totals.setdefault(key, {})
+        for column, dz in sleeve["shifts"].items():
+            sleeve_totals[column] = round(float(sleeve_totals.get(column, 0.0)) + dz, 6)
+    log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2), encoding="utf-8")
+    _emit("progress", value=100)
+    _emit(
+        "result",
+        outputPath=str(output),
+        created=created,
+        logPath=str(log_path),
+        sleeves=sleeves,
+        channels=applied_all,
+    )
+
+
 def lithology_codes(payload: JsonDict) -> None:
     """Statistics of lithology codes against PORO and the recommended reservoir codes."""
     path = str(payload.get("path", "")).strip()
@@ -777,14 +911,20 @@ def _ensure_curve_table_cache(
     *,
     force: bool = False,
 ) -> tuple[Path, JsonDict]:
-    source, cache_path, metadata_path, signature = _curve_table_cache_location(path)
+    source, _cache_path, _metadata_path, _signature = _curve_table_cache_location(path)
     if not force:
         cached = _valid_curve_table_cache(path)
         if cached:
             return cached
-    _curve_cache_directory().mkdir(parents=True, exist_ok=True)
-
     df = _deduplicate_columns(read_table(source))
+    return _write_curve_table_cache(path, df)
+
+
+def _write_curve_table_cache(path: str | Path, df: pd.DataFrame) -> tuple[Path, JsonDict]:
+    """Write the parquet cache of a table from a DataFrame that matches the file on disk."""
+    _source, cache_path, metadata_path, signature = _curve_table_cache_location(path)
+    _curve_cache_directory().mkdir(parents=True, exist_ok=True)
+    df = df.drop(columns=[CURVE_CACHE_WELL_KEY, CURVE_CACHE_PORT_KEY], errors="ignore").copy()
     columns = [str(column) for column in df.columns]
     wells = _unique_strings(df.get("Well")) if "Well" in df else []
     ports = _unique_strings(df.get("Port")) if "Port" in df else []
