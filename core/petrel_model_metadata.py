@@ -5,9 +5,8 @@ from pathlib import Path
 from bisect import bisect_right
 import uuid
 
-from core.petrel_lz4 import PETREL_LZ4_MAGIC, read_petrel_lz4_bytes, read_petrel_lz4_file
-from core.petrel_property_reader import _read_bxml_dictionary, _read_varint, _tag
-from core.petrel_trajectory_reader import _join_bxml_pages
+from core.petrel_lz4 import PETREL_LZ4_MAGIC, iter_petrel_file_blocks, read_petrel_lz4_bytes
+from core.petrel_bxml import Stream, _read_bxml_dictionary, _read_varint, _tag, model_records, unpack
 
 
 PETREL_MODEL_DATA = "Model.ptd"
@@ -18,6 +17,7 @@ class PetrelProjectNode:
     uuid: str
     parent_uuid: str | None
     visual_name: str | None
+    class_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -31,23 +31,55 @@ def read_petrel_object_names(ptd_path: str | Path, droids: list[str]) -> dict[st
     model_path = Path(ptd_path) / PETREL_MODEL_DATA
     if not model_path.is_file():
         return {}
-    raw = read_petrel_lz4_file(model_path, max_bytes=256 * 1024 * 1024)
-    return extract_petrel_object_names(raw, droids)
+    return _model_names(model_path, droids, parent=False)
 
 
 def read_petrel_parent_names(ptd_path: str | Path, droids: list[str]) -> dict[str, str]:
     model_path = Path(ptd_path) / PETREL_MODEL_DATA
     if not model_path.is_file():
         return {}
-    raw = read_petrel_lz4_file(model_path, max_bytes=256 * 1024 * 1024)
-    return extract_petrel_parent_names(raw, droids)
+    return _model_names(model_path, droids, parent=True)
 
 
-def read_petrel_property_paths(
-    project_path: str | Path,
-    property_droids: list[str],
-    grid_droids: list[str],
-) -> dict[str, PetrelPropertyPath]:
+def _model_names(model_path, droids, *, parent):
+    wanted = {uuid.UUID(uid).bytes_le: uid for droid in droids if (uid := _plain_uuid(droid))}
+    result = {}
+    unique = name = well = None
+    for names, record in model_records(iter_petrel_file_blocks(model_path)):
+        if unique is None:
+            if "unique_tag" not in names or "name" not in names:
+                continue
+            unique = _tag(names.index("unique_tag")) + b"\xb1"
+            name = _tag(names.index("name"))
+            if parent:
+                if "WellTraceSubject" not in names:
+                    return {}
+                well = _tag(names.index("WellTraceSubject"))
+        if parent and not record.startswith(well):
+            continue
+        pos = record.find(unique)
+        if pos < 0:
+            continue
+        start = pos + len(unique)
+        own = record[start:start+16]
+        if not parent and own not in wanted:
+            continue
+        title = _read_name_after_guid(record, start + 16, name)
+        if not title:
+            continue
+        if parent:
+            pos = record.find(b"\xb1", start + 16)
+            while pos >= 0:
+                guid = record[pos+1:pos+17]
+                if guid in wanted and guid != own:
+                    result[wanted[guid]] = title
+                pos = record.find(b"\xb1", pos + 1)
+        else:
+            result[wanted[own]] = title
+    return result
+
+
+def read_project_nodes(project_path: str | Path) -> dict[str, PetrelProjectNode]:
     path = Path(project_path)
     if not path.is_file():
         return {}
@@ -57,15 +89,100 @@ def read_petrel_property_paths(
         return {}
     try:
         raw = read_petrel_lz4_bytes(source[lz4_offset:], max_bytes=64 * 1024 * 1024)
-        nodes = extract_petrel_project_nodes(raw)
-    except (EOFError, OSError, UnicodeDecodeError, ValueError):
+        return extract_petrel_project_nodes(raw)
+    except (EOFError, OSError, ValueError):
         return {}
-    return resolve_petrel_property_paths(nodes, property_droids, grid_droids)
+
+
+def _guid(stream):
+    if stream.peek() in (0x81, 0xA9):
+        stream.read(1)
+        return None
+    stream.expect(b"\xb1")
+    return str(uuid.UUID(bytes_le=stream.read(16)))
+
+
+def _items(stream, field):
+    stream.field(field)
+    size = dict(stream.attributes()).get("Size")
+    if not isinstance(size, int):
+        raise ValueError(f"Missing collection size for {field}")
+    return range(size)
 
 
 def extract_petrel_project_nodes(raw: bytes) -> dict[str, PetrelProjectNode]:
-    names, body_offset = _read_bxml_dictionary(raw)
-    stream = _join_bxml_pages(raw, body_offset)
+    stream = Stream(raw, map_pages=True)
+    stream.root("ProjectSerializer", "node")
+    stream.field("storage_config")
+    for field in ("repository_service", "repository_sarchive_session", "subject_sarchive_session"):
+        stream.field(field)
+        stream.text()
+    stream.expect(b"\x01")
+    stream.field("ansi_code_page")
+    stream.integer()
+    fingerprints = _items(stream, "finger_prints")
+    stream.field("Version")
+    stream.integer()
+    for _ in fingerprints:
+        stream.field("finger_print")
+        for field in ("id", "current_version", "error_message", "severity"):
+            stream.field(field)
+            if field != "current_version":
+                stream.text()
+            else:
+                stream.number()
+        stream.expect(b"\x01")
+    stream.expect(b"\x01")
+    stream.field("active_draw_target_tag")
+    _guid(stream)
+    stream.field("class_infos")
+    dict(stream.attributes())
+    nodes = {}
+    for _ in _items(stream, "map"):
+        stream.field("entry")
+        stream.field("key")
+        class_name = stream.text()
+        stream.field("value")
+        dict(stream.attributes())
+        for _ in _items(stream, "stubs"):
+            stream.field("item")
+            kind = dict(stream.attributes()).get("Type")
+            stream.field("parentTag")
+            parent = _guid(stream)
+            if kind == "SubjectStub":
+                stream.field("uniqueTag")
+                uid = _guid(stream)
+                stream.field("kidIndex")
+                if stream.peek() == 0xB3:
+                    stream.read(9)
+                else:
+                    stream.number()
+                stream.field("visualName")
+                name = stream.text().strip()
+                stream.boolean("hasVisibleIcon")
+                for _ in _items(stream, "dataFiles"):
+                    stream.field("item")
+                    stream.text()
+                stream.expect(b"\x01")
+                stream.field("updateInfo")
+                dict(stream.attributes())
+                stream.field("time")
+                stream.expect(b"\x97")
+                stream.read(8)
+                stream.field("username")
+                stream.text()
+                stream.expect(b"\x01")
+                if uid and (uid not in nodes or name):
+                    nodes[uid] = PetrelProjectNode(uid, parent, name or None, class_name)
+            elif kind not in ("UserDataStub", "StorableStub"):
+                raise ValueError(f"Unsupported project stub: {kind}")
+            stream.expect(b"\x01")
+        stream.expect(b"\x01\x01\x01")
+    return nodes
+
+
+def legacy_project_nodes(raw: bytes) -> dict[str, PetrelProjectNode]:
+    names, stream = unpack(raw)
     try:
         unique_marker = _tag(names.index("uniqueTag")) + b"\xb1"
         parent_marker = _tag(names.index("parentTag"))

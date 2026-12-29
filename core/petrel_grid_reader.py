@@ -13,10 +13,10 @@ import tempfile
 import numpy as np
 
 from core.petrel_lz4 import PetrelLz4Blob, read_first_petrel_lz4_block
-from core.petrel_property_reader import _read_bxml_dictionary, _read_varint, _tag
+from core.petrel_bxml import Stream, _read_bxml_dictionary, _read_varint, _tag
 
 
-_GRID_INDEX_VERSION = 5
+_GRID_INDEX_VERSION = 6
 _STRAIGHT_PILLAR_MARKER = b"\x40\x06\x00\x88\x07"
 _POSITION_MARKER = b"\x4c\x01\x93\x02"
 _CURVE_SIZE_MARKER = b"\x4c\x89\x03"
@@ -62,6 +62,192 @@ class _GridIndex:
     page_raw_starts: np.ndarray
     page_sizes: np.ndarray
     geometry_mode: str
+    split: np.ndarray | None = None
+
+
+def _grid_dimensions(stream):
+    stream.root("PillarGrid2")
+    stream.field("user_data")
+    if dict(stream.attributes()).get("Size") != 0:
+        raise ValueError("Unsupported grid user data")
+    stream.expect(b"\x01")
+    nx, ny = stream.dimensions("node_size", 2)
+    if min(nx, ny) < 2:
+        raise ValueError("Invalid PillarGrid2 dimensions")
+    return nx - 1, ny - 1
+
+
+def _skip_flags(stream):
+    dict(stream.attributes())
+    stream.field("bool_count")
+    count = stream.integer()
+    stream.field("bitmask")
+    dict(stream.attributes())
+    size = stream.binary_size()
+    if size != (count + 7) // 8:
+        raise ValueError("Invalid grid bitmask length")
+    stream.spans(size)
+    stream.expect(b"\x01\x01")
+
+
+def _grid_types(stream, expected):
+    flags = [(key, stream.boolean("has_" + key)) for key in ("node_defs", "cell_defs", "connections")]
+    for name, enabled in flags:
+        if enabled:
+            stream.field(name)
+            _skip_flags(stream)
+    if stream.boolean("has_segments"):
+        stream.field("segments")
+        dict(stream.attributes())
+        stream.spans(4 * stream.array_length("kidtag", b"\x8d"))
+        stream.expect(b"\x01")
+    for name, label in (("regions", "regions_name"), ("regions_1", "regions_name1")):
+        stream.field(name)
+        dict(stream.attributes())
+        stream.field("no_elements")
+        if stream.integer():
+            raise ValueError("Nonempty Petrel region arrays are not supported")
+        stream.field("pages")
+        if dict(stream.attributes()).get("Size"):
+            raise ValueError("Unsupported Petrel region pages")
+        stream.expect(b"\x01\x01")
+        stream.field(label)
+        stream.text()
+    stream.field("pillar_types")
+    dict(stream.attributes())
+    if stream.array_length("type", b"\x8d") != expected:
+        raise ValueError("Pillar count does not match grid dimensions")
+    types = np.frombuffer(stream.read(4 * expected), "<i4")
+    stream.expect(b"\x01")
+    stream.field("pillars")
+    dict(stream.attributes())
+    return types
+
+
+def _read_xy(stream, mode):
+    if mode == "position":
+        stream.field("position")
+        if stream.array_length("double", b"\x93") != 2:
+            raise ValueError("Invalid pillar XY")
+        xy = struct.unpack("<dd", stream.read(16))
+        stream.expect(b"\x01")
+        for field in ("zmin", "zmax"):
+            stream.field(field)
+            stream.number()
+    else:
+        stream.field("curve")
+        stream.field("size")
+        count = stream.integer()
+        stream.field("vertices")
+        dict(stream.attributes())
+        if count < 2 or stream.array_length("double", b"\x93") != count * 3:
+            raise ValueError("Invalid pillar vertices")
+        vertices = np.frombuffer(stream.read(count * 24), "<f8").reshape(count, 3)
+        if not np.isfinite(vertices).all() or np.ptp(vertices[:, :2], axis=0).max() > _VERTICAL_CURVE_XY_TOLERANCE:
+            raise ValueError("Non-vertical curve pillar cannot be represented by one XY")
+        xy = vertices[:, :2].mean(axis=0)
+        stream.expect(b"\x01\x01")
+    stream.expect(b"\x01")
+    return xy
+
+
+def _sequence(stream):
+    stream.field("sequence")
+    dict(stream.attributes())
+    for field in ("max_truncated", "min_truncated"):
+        stream.field(field)
+        stream.number()
+    stream.field("zvalues")
+    size = dict(stream.attributes()).get("Size")
+    n = stream.array_length("float", b"\x91")
+    if n < 2 or size != n:
+        raise ValueError("Inconsistent pillar Z count")
+    offset = stream.position
+    stream.spans(n * 4)
+    stream.expect(b"\x01")
+    if stream.boolean("has_bools"):
+        stream.field("bools")
+        _skip_flags(stream)
+    stream.expect(b"\x01")
+    return offset, n
+
+
+def _split_sequences(stream):
+    stream.field("unique_indices")
+    dict(stream.attributes())
+    if stream.array_length("index", b"\x8d") != 4:
+        raise ValueError("Expected four pillar quadrants")
+    ids = struct.unpack("<4I", stream.read(16))
+    if max(ids) > 3 or set(ids) != set(range(max(ids) + 1)):
+        raise ValueError("Invalid split pillar sequence indices")
+    stream.expect(b"\x01")
+    stream.field("sequences")
+    dict(stream.attributes())
+    sequences = [_sequence(stream) for _ in range(max(ids) + 1)]
+    if len({n for _, n in sequences}) != 1:
+        raise ValueError("Different Z counts on one split pillar")
+    stream.expect(b"\x01")
+    stream.field("has_is_faulted")
+    dict(stream.attributes())
+    if stream.array_length("bool", b"\xb5") != 4:
+        raise ValueError("Unexpected fault flags")
+    flags = stream.read(4)
+    stream.expect(b"\x01")
+    stream.field("faulted_state")
+    dict(stream.attributes())
+    for flag in flags:
+        if flag:
+            stream.field("is_faulted")
+            _skip_flags(stream)
+    stream.expect(b"\x01")
+    stream.field("fault_tags")
+    if dict(stream.attributes()).get("Size"):
+        stream.spans(4 * stream.array_length("kidtag", b"\x8d"))
+    stream.expect(b"\x01")
+    return sequences[0], tuple(sequences[j][0] for j in ids)
+
+
+def _index_grid(blob, ni, nj):
+    stream = Stream(blob, map_pages=True)
+    if _grid_dimensions(stream) != (ni, nj):
+        raise ValueError("Grid dimensions changed during read")
+    count = (ni + 1) * (nj + 1)
+    types = _grid_types(stream, count)
+    mode = "position" if "position" in stream.names else "vertical_curve"
+    xy = np.full((count, 2), np.nan)
+    offsets = np.full(count, -1, dtype=np.int64)
+    sizes = np.zeros(count, dtype=np.uint32)
+    split = []
+    for index in np.flatnonzero(types):
+        try:
+            stream.field("pillar")
+            dict(stream.attributes())
+            stream.field("degree")
+            stream.number()
+            stream.field("old_value")
+            stream.number()
+            if stream.boolean("is_truncated"):
+                raise ValueError("Truncated pillar")
+            stream.field("geometry")
+            dict(stream.attributes())
+            xy[index] = _read_xy(stream, mode)
+            if types[index] == 5:
+                (offsets[index], sizes[index]), quadrants = _split_sequences(stream)
+                split.append((index, *quadrants))
+            elif types[index] in (2, 4):
+                offsets[index], sizes[index] = _sequence(stream)
+                if types[index] == 4:
+                    stream.field("fault_tag")
+                    stream.number()
+            else:
+                raise ValueError(f"Unknown pillar type {types[index]}")
+            stream.expect(b"\x01")
+        except ValueError as exc:
+            raise ValueError(f"Pillar {index} at logical byte {stream.position}: {exc}") from exc
+    stream.expect(b"\x01")
+    logical, raw, lengths = np.asarray(stream.pages, dtype=np.int64).T
+    return _GridIndex(xy, offsets, sizes, logical, raw, lengths, mode,
+                      np.asarray(split, dtype=np.int64).reshape(-1, 5))
 
 
 class PetrelGridReader:
@@ -72,7 +258,7 @@ class PetrelGridReader:
         ni, nj = _parse_horizontal_shape(self.blob)
         index = _load_grid_index(self.blob.data_path, int(data_pk), ni, nj)
         if index is None:
-            index = self._build_pillar_index(ni, nj)
+            index = _index_grid(self.blob, ni, nj)
             _save_grid_index(self.blob.data_path, int(data_pk), ni, nj, index)
         self._pillar_xy = index.xy
         self._z_offsets = index.z_offsets
@@ -81,6 +267,7 @@ class PetrelGridReader:
         self._page_raw_starts = index.page_raw_starts
         self._page_sizes = index.page_sizes
         self.geometry_mode = index.geometry_mode
+        self._split = {int(row[0]): row[1:] for row in index.split}
 
         unique_counts = np.unique(self._z_counts[self._z_counts > 0])
         if len(unique_counts) != 1 or int(unique_counts[0]) < 2:
@@ -111,9 +298,10 @@ class PetrelGridReader:
             (j + 1) * stride + i + 1,
         )
         pillars = []
-        for pillar_index in pillar_indices:
+        # Petrel stores sequences around the pillar, not in I-fast cell corner order.
+        for pillar_index, quadrant in zip(pillar_indices, (2, 1, 3, 0), strict=True):
             xy = self._pillar_xy[pillar_index]
-            z = self._read_pillar_z(pillar_index)
+            z = self._read_pillar_z(pillar_index, quadrant if pillar_index in self._split else None)
             points = np.empty((self.layout.nk + 1, 3), dtype=np.float64)
             points[:, :2] = xy
             points[:, 2] = z
@@ -288,12 +476,13 @@ class PetrelGridReader:
         )
 
     @lru_cache(maxsize=128)
-    def _read_pillar_z(self, pillar_index: int) -> np.ndarray:
+    def _read_pillar_z(self, pillar_index: int, quadrant: int | None = None) -> np.ndarray:
         count = int(self._z_counts[pillar_index])
         if count == 0:
             return np.full(self.layout.nk + 1, np.nan, dtype=np.float64)
         if len(self._page_sizes):
-            raw = self._read_paged_range(int(self._z_offsets[pillar_index]), count * 4)
+            offset = self._z_offsets[pillar_index] if quadrant is None else self._split[pillar_index][quadrant]
+            raw = self._read_paged_range(int(offset), count * 4)
         else:
             raw_size = count * 4
             offset = int(self._z_offsets[pillar_index])
@@ -363,12 +552,12 @@ class _BlobStream:
 
 def _parse_horizontal_shape(blob: PetrelLz4Blob) -> tuple[int, int]:
     first_block = blob.read_range(0, min(blob.uncompressed_size, 1024 * 1024))
-    return _parse_horizontal_shape_data(first_block)
+    return _grid_dimensions(Stream(first_block))
 
 
 def read_petrel_grid_horizontal_shape(data_path: str | Path, data_pk: int) -> tuple[int, int]:
     first_block = read_first_petrel_lz4_block(data_path, data_pk)
-    return _parse_horizontal_shape_data(first_block)
+    return _grid_dimensions(Stream(first_block))
 
 
 def _parse_horizontal_shape_data(first_block: bytes) -> tuple[int, int]:
@@ -676,19 +865,6 @@ def _load_grid_index(data_path: Path, data_pk: int, ni: int, nj: int) -> _GridIn
         stat = data_path.stat()
         with np.load(path, allow_pickle=False) as cached:
             if "version" not in cached.files:
-                if (
-                    int(cached["source_size"]) == stat.st_size
-                    and int(cached["source_mtime_ns"]) == stat.st_mtime_ns
-                    and int(cached["ni"]) == ni
-                    and int(cached["nj"]) == nj
-                ):
-                    expected = (ni + 1) * (nj + 1)
-                    xy = np.asarray(cached["xy"], dtype=np.float64)
-                    offsets = np.asarray(cached["z_offsets"], dtype=np.int64)
-                    counts = np.asarray(cached["z_counts"], dtype=np.uint32)
-                    if xy.shape == (expected, 2) and offsets.shape == counts.shape == (expected,):
-                        empty = np.asarray([], dtype=np.int64)
-                        return _GridIndex(xy, offsets, counts, empty, empty, empty, "position")
                 return None
             if (
                 int(cached["version"]) != _GRID_INDEX_VERSION
@@ -707,6 +883,7 @@ def _load_grid_index(data_path: Path, data_pk: int, ni: int, nj: int) -> _GridIn
                 page_raw_starts=np.asarray(cached["page_raw_starts"], dtype=np.int64),
                 page_sizes=np.asarray(cached["page_sizes"], dtype=np.int64),
                 geometry_mode=str(cached["geometry_mode"].item()),
+                split=np.asarray(cached["split"], dtype=np.int64),
             )
             if (
                 index.xy.shape != (expected, 2)
@@ -743,6 +920,7 @@ def _save_grid_index(data_path: Path, data_pk: int, ni: int, nj: int, index: _Gr
                 page_raw_starts=index.page_raw_starts,
                 page_sizes=index.page_sizes,
                 geometry_mode=np.asarray(index.geometry_mode),
+                split=index.split,
             )
             temporary_path.replace(path)
         finally:

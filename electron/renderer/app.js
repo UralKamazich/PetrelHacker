@@ -407,7 +407,7 @@ async function inspectModelSource(index) {
 }
 
 function gridLabel(grid) {
-  const title = grid.title || grid.uuid || 'grid';
+  const title = grid.displayTitle || grid.title || grid.uuid || 'grid';
   const shape = [grid.ni, grid.nj, grid.nk].every(value => value) ? ` · ${grid.ni}×${grid.nj}×${grid.nk}` : '';
   return `${title}${shape} · ${gridPropertyCount(grid)} props`;
 }
@@ -1426,7 +1426,7 @@ function renderProperties() {
     block.innerHTML = `
       <summary>
         <span class="model-badge" data-model-color="${escapeHtml(model.label)}">${escapeHtml(model.label)}</span>
-        <span class="property-model-name">${escapeHtml(basename(model.path))}${grid ? ` · ${escapeHtml(grid.title)}` : ''}</span>
+        <span class="property-model-name">${escapeHtml(basename(model.path))}${grid ? ` · ${escapeHtml(grid.displayTitle || grid.title)}` : ''}</span>
         <span class="property-model-count" data-model-count="${escapeHtml(model.label)}"></span>
       </summary>`;
     const content = document.createElement('div');

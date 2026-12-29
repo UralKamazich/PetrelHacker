@@ -5,9 +5,9 @@ from pathlib import Path
 import re
 import uuid
 
-from core.petrel_lz4 import PETREL_LZ4_MAGIC, read_petrel_lz4_bytes, read_petrel_lz4_file
-from core.petrel_property_reader import _read_bxml_dictionary, _read_varint
-from core.petrel_trajectory_reader import _read_bxml_number
+from core.petrel_lz4 import iter_petrel_file_blocks
+from core.petrel_bxml import _read_bxml_number, _read_varint, _tag, model_records
+from core.petrel_model_metadata import PetrelProjectNode, read_project_nodes
 
 
 _CLASS_MARKER = b"\x42\x2a\x42\x2c\x99"
@@ -34,29 +34,23 @@ class _ProjectStub:
     title: str
 
 
-def read_petrel_named_horizons(project_path: str | Path) -> list[PetrelNamedHorizon]:
+def read_petrel_named_horizons(
+    project_path: str | Path, nodes: dict[str, PetrelProjectNode] | None = None,
+) -> list[PetrelNamedHorizon]:
     path = Path(project_path)
-    source = path.read_bytes()
-    lz4_offset = source.find(PETREL_LZ4_MAGIC)
-    if lz4_offset < 0:
+    if nodes is None:
+        nodes = read_project_nodes(path)
+    folders = {uid: n.parent_uuid for uid, n in nodes.items() if n.class_name == "HorizonFolder"}
+    if not folders:
         return []
-    raw = read_petrel_lz4_bytes(source[lz4_offset:], max_bytes=64 * 1024 * 1024)
-    folders = {item.uuid: item.parent_uuid for item in _read_class_stubs(raw, "HorizonFolder")}
-    horizon_indices = _read_model_horizon_indices(path.with_suffix(".ptd") / "Model.ptd")
-    result: list[PetrelNamedHorizon] = []
-    for item in _read_class_stubs(raw, "HorizonSubject"):
-        grid_uuid = folders.get(item.parent_uuid)
-        k_index = horizon_indices.get(item.uuid)
-        if grid_uuid is None or k_index is None or _TECHNICAL_HORIZON.fullmatch(item.title):
+    indices = _read_model_horizon_indices(path.with_suffix(".ptd") / "Model.ptd")
+    result = []
+    for uid, node in nodes.items():
+        if node.class_name != "HorizonSubject" or not node.visual_name:
             continue
-        result.append(
-            PetrelNamedHorizon(
-                uuid=item.uuid,
-                title=item.title,
-                grid_uuid=grid_uuid,
-                k_index=k_index,
-            )
-        )
+        grid = folders.get(node.parent_uuid)
+        if grid and uid in indices and not _TECHNICAL_HORIZON.fullmatch(node.visual_name):
+            result.append(PetrelNamedHorizon(uid, node.visual_name, grid, indices[uid]))
     return result
 
 
@@ -142,49 +136,27 @@ def _uuid_after(data: bytes, offset: int) -> str:
 def _read_model_horizon_indices(model_path: Path) -> dict[str, int]:
     if not model_path.is_file():
         return {}
-    raw = read_petrel_lz4_file(model_path, max_bytes=256 * 1024 * 1024)
-    names, body_offset = _read_bxml_dictionary(raw)
-    try:
-        unique_marker = _large_tag(names.index("unique_tag")) + b"\xb1"
-        horizon_index_marker = _large_tag(names.index("horizon_index"))
-    except ValueError:
-        return {}
-    result: dict[str, int] = {}
-    offset = body_offset
-    while True:
-        marker_offset = raw.find(unique_marker, offset)
-        if marker_offset < 0:
-            return result
-        offset = marker_offset + 1
-        uuid_offset = marker_offset + len(unique_marker)
-        try:
-            item_uuid = _uuid_after(raw, uuid_offset)
-        except ValueError:
+    result = {}
+    subject = unique = index = None
+    for names, record in model_records(iter_petrel_file_blocks(model_path)):
+        if subject is None:
+            try:
+                subject = _tag(names.index("HorizonSubject"))
+                unique = _tag(names.index("unique_tag")) + b"\xb1"
+                index = _tag(names.index("horizon_index"))
+            except ValueError:
+                return {}
+        if not record.startswith(subject):
             continue
-        index_offset = raw.find(
-            horizon_index_marker,
-            uuid_offset + 16,
-            min(len(raw), uuid_offset + 768),
-        )
-        if index_offset < 0:
+        pos = record.find(unique)
+        if pos < 0:
             continue
-        try:
-            value, _value_end = _read_bxml_number(
-                raw, index_offset + len(horizon_index_marker)
-            )
-            k_index = int(value)
-        except (IndexError, ValueError):
+        start = pos + len(unique)
+        offset = record.find(index, start + 16)
+        if offset < 0:
             continue
-        if k_index == value and k_index >= 0:
-            result[item_uuid] = k_index
-
-
-def _large_tag(index: int) -> bytes:
-    value = index * 2
-    encoded = bytearray()
-    while True:
-        byte = value & 0x7F
-        value >>= 7
-        encoded.append(byte | (0x80 if value else 0))
-        if not value:
-            return b"\x42" + bytes(encoded)
+        uid = _uuid_after(record, start)
+        value, _ = _read_bxml_number(record, offset + len(index))
+        if isinstance(value, int) and value >= 0:
+            result[uid] = value
+    return result

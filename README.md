@@ -160,15 +160,23 @@ normalized, including Cyrillic/Latin lookalikes such as `6А031` vs `6A031`.
 `core.petrel_project_reader.PetrelProjectReader` reads `.pet` / `.ptd`
 projects directly (no RESQML export needed):
 
-- `Data.ptd` is SQLite; object blobs are LZ4-compressed BXML streams.
-- Grids are `PillarGrid2` objects. Pillar record markers are derived from the
-  file's BXML dictionary (tag numbers shift when a grid stores extra sections
-  such as `connections`).
-- Faulted pillars (types 4/5) are read using their first z-sequence; cells next
-  to a fault may be offset by the fault throw.
-- Grids larger than 256 MB are indexed in a streaming pass over de-framed BXML
-  pages. Pillar indexes are cached in `~/Library/Caches/PetrelHacker/grid-index`.
-- Decode failures name the actual cause (grid or property and the reason).
+- `Data.ptd` is SQLite. The reader decodes LZ4 blocks and follows declared BXML
+  frames, dictionary extensions, array sizes and numeric types. A physical
+  frame can split a value; bytes inside a value are not frame markers.
+- The project tree supplies original names, property folders and grid UUIDs.
+  Equal sizes or titles do not merge grids. Repeated titles are qualified in
+  the selector. Without a project tree, only a unique matching horizontal
+  shape can resolve a property; ambiguous records are omitted.
+- `Model.ptd` is processed record by record for horizon indices and fallback
+  names. A standalone `.ptd` folder may lack project folders and horizons.
+- `PillarGrid2` supports position and vertical curve geometry. Split pillars
+  select a Z sequence per adjacent cell corner. Inclined curves and variable
+  Z counts are rejected. Grid indexes are cached under the OS user cache.
+- Property pages may vary in size. Sparse masks are checked against the
+  stored value count. Supported vectors are float32, uint8 and uint16.
+  Undefined values are kept distinct from zero.
+- Section cache keys include the project, `Data.ptd` and `Model.ptd`. The
+  old fixed-stride property reader is retained only for offline comparisons.
 
 ## RESQML / EPC Storage
 

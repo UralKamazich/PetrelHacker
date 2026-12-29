@@ -196,6 +196,9 @@ def load_models(payload: JsonDict) -> None:
         _emit("log", message=f"Opening model {label}: {path}")
         at(0.0, "Opening model")
         reader = open_model_reader(path, progress=open_progress)
+        if isinstance(reader, PetrelProjectReader) and reader.unresolved_property_count:
+            _emit("log", message=f"{label}: {reader.unresolved_property_count} property records omitted "
+                  "because of duplicate UUIDs or unresolved grid references.")
         grids = reader.list_grids()
         selected_grid_uuid = ""
         if grids:
@@ -1585,7 +1588,15 @@ def _section_cache_key(payload: JsonDict) -> str:
 
 
 def _file_cache_identity(path: Path) -> JsonDict:
-    if path.suffix.lower() == ".snp":
+    suffix = path.suffix.lower()
+    if suffix == ".pet" or (suffix == ".ptd" and path.is_dir()):
+        directory = path.with_suffix(".ptd") if suffix == ".pet" else path
+        return {
+            "petrelReaderVersion": 2,
+            "project": _file_stat_identity(path.with_suffix(".pet")),
+            "resources": [_file_stat_identity(directory / name) for name in ("Data.ptd", "Model.ptd")],
+        }
+    if suffix == ".snp":
         root = path.with_suffix(".snf")
         return {"path": str(path.resolve()), "resources": [
             _file_cache_identity(root / name) for name in (
@@ -1593,6 +1604,10 @@ def _file_cache_identity(path: Path) -> JsonDict:
                 "State/ProjectHistory/project_history.rec",
             )
         ]}
+    return _file_stat_identity(path)
+
+
+def _file_stat_identity(path: Path) -> JsonDict:
     try:
         stat = path.stat()
         return {

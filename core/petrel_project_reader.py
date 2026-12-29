@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 import sqlite3
@@ -12,7 +13,8 @@ from core.petrel_horizon_reader import PetrelNamedHorizon, read_petrel_named_hor
 from core.petrel_model_metadata import (
     read_petrel_object_names,
     read_petrel_parent_names,
-    read_petrel_property_paths,
+    read_project_nodes,
+    resolve_petrel_property_paths,
 )
 from core.petrel_trajectory_reader import (
     read_petrel_trajectory,
@@ -105,6 +107,9 @@ class PetrelProjectReader:
         self._property_names: dict[str, tuple[str, ...]] = {}
         self._geological_grid_uuid: str | None = None
         self._model_names: dict[str, str] = {}
+        self._well_names: dict[str, str] = {}
+        self._grid_parents: dict[str, str] = {}
+        self.unresolved_property_count = 0
         self._companion_epc_path: Path | None = None
         self._companion_readers: dict[str, ResqmlReader] = {}
         self._column_centers_cache: dict[str, object] = {}
@@ -143,21 +148,35 @@ class PetrelProjectReader:
             ("PillarGrid2", "FloatProperty", "IntProperty"),
         )
         step(1, "Project index")
-        self._model_names = read_petrel_object_names(
-            self.project.ptd_path,
-            [row[1] for row in object_rows],
-        )
+        nodes = read_project_nodes(self.project.project_path)
+        self._model_names = {
+            uid: node.visual_name for uid, node in nodes.items() if node.visual_name
+        }
+        missing = [row[1] for row in object_rows if _plain_uuid(row[1]) not in self._model_names]
+        if missing:
+            self._model_names.update(read_petrel_object_names(self.project.ptd_path, missing))
+        self._well_names = {
+            uid: node.visual_name for uid, node in nodes.items()
+            if node.class_name == "WellTraceSubject" and node.visual_name
+        }
         step(2, "Object names")
         self._grids = self._load_grids()
+        self._grid_parents = {
+            grid.uuid: self._model_names.get(node.parent_uuid, "")
+            for grid in self._grids if (node := nodes.get(_plain_uuid(grid.uuid)))
+        }
         step(3, "Grids")
-        self._properties = self._load_properties()
+        self._properties = self._load_properties(nodes)
         step(4, "Properties")
-        self._named_horizons = read_petrel_named_horizons(self.project.project_path)
+        self._named_horizons = read_petrel_named_horizons(self.project.project_path, nodes)
         step(5, "Named surfaces")
         self._apply_native_grid_shapes_from_properties()
-        self._apply_native_metadata_summary()
         step(6, "Grid shapes")
         self._enrich_from_companion_resqml()
+        self._apply_native_metadata_summary()
+        self.unresolved_property_count = sum(row[2] != "PillarGrid2" for row in object_rows) - sum(
+            bool(p.supporting_grid_uuid) for p in self._properties
+        )
         step(7, "Companion RESQML")
         if len(self._grids) == 1:
             self._selected_grid_uuid = self._grids[0].uuid
@@ -180,24 +199,21 @@ class PetrelProjectReader:
     def list_properties(self) -> list[PropertyInfo]:
         if self._selected_grid_uuid is None:
             return list(self._properties)
-        selected = _plain_uuid(self._selected_grid_uuid)
-        scoped = [
-            prop
-            for prop in self._properties
-            if prop.supporting_grid_uuid and _plain_uuid(prop.supporting_grid_uuid) == selected
-        ]
-        grid_shape = self.get_grid_shape()
-        if all(value is not None for value in grid_shape):
-            ni, nj, nk = grid_shape
-            matching_shape = (nk, nj, ni)
-            matching = [prop for prop in scoped if prop.shape == matching_shape]
-            if matching:
-                return matching
-        if scoped:
-            return scoped
-        if not any(prop.supporting_grid_uuid for prop in self._properties):
-            return list(self._properties)
-        return []
+        return [p for p in self._properties if self._matches_selected_grid(p)]
+
+    def _matches_selected_grid(self, prop: PropertyInfo) -> bool:
+        self._require_selected_grid()
+        if prop.supporting_grid_uuid:
+            if _plain_uuid(prop.supporting_grid_uuid) != _plain_uuid(self._selected_grid_uuid):
+                return False
+        elif len(self._grids) != 1 or any(p.supporting_grid_uuid for p in self._properties):
+            return False
+        if not prop.shape:
+            return True
+        return len(prop.shape) == 3 and all(
+            expected is None or actual == expected
+            for actual, expected in zip(reversed(prop.shape), self.get_grid_shape())
+        )
 
     def list_named_horizons(self) -> list[PetrelNamedHorizon]:
         if self._selected_grid_uuid is None:
@@ -348,6 +364,13 @@ class PetrelProjectReader:
             for horizon in self._named_horizons
             if _plain_uuid(horizon.grid_uuid) == _plain_uuid(grid.uuid)
         ]
+        siblings = [other for other in self._grids if other.title == grid.title]
+        if len(siblings) > 1:
+            parent = self._grid_parents.get(grid.uuid)
+            display = f"{parent} / {grid.title}" if parent else grid.title
+            if sum(self._grid_parents.get(other.uuid) == parent for other in siblings) > 1:
+                display += f" [{_plain_uuid(grid.uuid)[:8]}]"
+            result["displayTitle"] = display
         result.update(
             propertyCount=self._property_counts.get(grid.uuid, 0),
             propertyNames=list(property_names),
@@ -385,18 +408,17 @@ class PetrelProjectReader:
             )
         return grids
 
-    def _load_properties(self) -> list[PropertyInfo]:
+    def _load_properties(self, nodes) -> list[PropertyInfo]:
         rows = _query_project_objects(self.data_path, ("FloatProperty", "IntProperty"))
-        grid_by_property = _property_grid_assignments(self.data_path)
+        # Repeated result objects cannot be addressed unambiguously by UUID.
+        counts = Counter(_plain_uuid(row[1]) for row in rows)
         grids_by_horizontal_shape: dict[tuple[int, int], list[str]] = {}
         for grid in self._grids:
             if grid.ni is not None and grid.nj is not None:
                 grids_by_horizontal_shape.setdefault((grid.ni, grid.nj), []).append(grid.uuid)
-        hierarchy = read_petrel_property_paths(
-            self.project.project_path,
-            [row[1] for row in rows],
-            [grid.uuid for grid in self._grids],
-        ) if self.project else {}
+        hierarchy = resolve_petrel_property_paths(
+            nodes, [row[1] for row in rows], [grid.uuid for grid in self._grids],
+        )
         grid_uuid_by_plain = {
             _plain_uuid(grid.uuid): grid.uuid
             for grid in self._grids
@@ -405,6 +427,8 @@ class PetrelProjectReader:
         for index, row in enumerate(rows):
             data_pk, droid, blob_type, time_stamp, bytes_size = row
             normalized = _plain_uuid(str(droid))
+            if counts[normalized] != 1:
+                continue
             property_path = hierarchy.get(normalized)
             title = property_path.title if property_path and property_path.title else self._model_names.get(normalized)
             if not title:
@@ -421,8 +445,6 @@ class PetrelProjectReader:
             shape_candidates = grids_by_horizontal_shape.get((ni, nj), [])
             if supporting_grid_uuid is None and len(shape_candidates) == 1:
                 supporting_grid_uuid = shape_candidates[0]
-            if supporting_grid_uuid is None:
-                supporting_grid_uuid = grid_by_property.get(normalized)
             properties.append(
                 PropertyInfo(
                     index=index,
@@ -443,7 +465,10 @@ class PetrelProjectReader:
             raise RuntimeError("Petrel project is not opened.")
         rows = _query_project_objects(self.data_path, ("DummyWellTraceSubjectShape",))
         if rows:
-            well_names = read_petrel_object_names(self.project.ptd_path, [row[1] for row in rows])
+            well_names = dict(self._well_names)
+            missing = [row[1] for row in rows if _plain_uuid(row[1]) not in well_names]
+            if missing:
+                well_names.update(read_petrel_object_names(self.project.ptd_path, missing))
         else:
             rows = _query_project_objects(self.data_path, ("XYZTrajectoryProviderData",))
             well_names = read_petrel_parent_names(self.project.ptd_path, [row[1] for row in rows])
@@ -483,7 +508,13 @@ class PetrelProjectReader:
                 reader.open(validate_with_resqpy=False)
             except (OSError, ValueError):
                 continue
-            matched_grids = [grid for grid in reader.list_grids() if _plain_uuid(grid.uuid) in petrel_grids]
+            matched_grids = []
+            for grid in reader.list_grids():
+                native = petrel_grids.get(_plain_uuid(grid.uuid))
+                if native and all(a is None or b is None or a == b for a, b in (
+                    (grid.ni, native.ni), (grid.nj, native.nj), (grid.nk, native.nk),
+                )):
+                    matched_grids.append(grid)
             if not matched_grids:
                 continue
 
@@ -493,6 +524,7 @@ class PetrelProjectReader:
                 for prop in reader.list_properties()
                 if _plain_uuid(prop.uuid) in petrel_properties
                 and _plain_uuid(prop.supporting_grid_uuid or "") in matched_grid_ids
+                and _compatible_property(petrel_properties[_plain_uuid(prop.uuid)], prop)
             ]
             self._apply_companion_metadata(matched_grids, matched_properties)
             for grid in matched_grids:
@@ -516,21 +548,13 @@ class PetrelProjectReader:
                 self._geological_grid_uuid = grid.uuid
 
     def _apply_native_grid_shapes_from_properties(self) -> None:
-        nk_by_grid: dict[str, int] = {}
+        layers: dict[str, set[int]] = {}
         for prop in self._properties:
             if prop.supporting_grid_uuid and prop.shape and len(prop.shape) == 3:
-                nk_by_grid.setdefault(prop.supporting_grid_uuid, int(prop.shape[0]))
+                layers.setdefault(prop.supporting_grid_uuid, set()).add(int(prop.shape[0]))
         self._grids = [
-            GridInfo(
-                index=grid.index,
-                title=grid.title,
-                uuid=grid.uuid,
-                ni=grid.ni,
-                nj=grid.nj,
-                nk=nk_by_grid.get(grid.uuid, grid.nk),
-                grid_type=grid.grid_type,
-                hdf_paths=grid.hdf_paths,
-            )
+            replace(grid, nk=next(iter(layers[grid.uuid])))
+            if grid.nk is None and len(layers.get(grid.uuid, ())) == 1 else grid
             for grid in self._grids
         ]
 
@@ -550,7 +574,7 @@ class PetrelProjectReader:
             properties.append(
                 PropertyInfo(
                     index=prop.index,
-                    title=metadata.title,
+                    title=prop.title if _plain_uuid(prop.uuid) in self._model_names else metadata.title,
                     uuid=prop.uuid,
                     indexable_element=metadata.indexable_element,
                     uom=metadata.uom,
@@ -558,48 +582,32 @@ class PetrelProjectReader:
                     property_type=prop.property_type,
                     supporting_grid_uuid=_petrel_droid(metadata.supporting_grid_uuid or ""),
                     hdf_paths=prop.hdf_paths,
-                    shape=metadata.shape,
+                    shape=prop.shape or metadata.shape,
                     dtype=prop.dtype,
                     folder_path=prop.folder_path,
                 )
             )
         self._properties = properties
 
-        names_by_grid: dict[str, list[str]] = {}
-        for prop in companion_properties:
-            grid_uuid = _plain_uuid(prop.supporting_grid_uuid or "")
-            names_by_grid.setdefault(grid_uuid, []).append(prop.title)
-
         grids: list[GridInfo] = []
         for grid in self._grids:
             plain_uuid = _plain_uuid(grid.uuid)
             metadata = grid_metadata.get(plain_uuid)
-            names = list(self._property_names.get(grid.uuid, ()))
-            for name in names_by_grid.get(plain_uuid, []):
-                if name not in names:
-                    names.append(name)
-            is_geological = _has_geological_properties(names)
             title = grid.title
-            if metadata:
-                role = "Geological model" if is_geological else "Petrel model"
-                title = f"{role} - {metadata.title}"
+            if metadata and plain_uuid not in self._model_names:
+                title = metadata.title
             grids.append(
                 GridInfo(
                     index=grid.index,
                     title=title,
                     uuid=grid.uuid,
-                    ni=metadata.ni if metadata else grid.ni,
-                    nj=metadata.nj if metadata else grid.nj,
-                    nk=metadata.nk if metadata else grid.nk,
+                    ni=grid.ni or (metadata.ni if metadata else None),
+                    nj=grid.nj or (metadata.nj if metadata else None),
+                    nk=grid.nk or (metadata.nk if metadata else None),
                     grid_type=grid.grid_type,
                     hdf_paths=grid.hdf_paths,
                 )
             )
-            if names:
-                self._property_counts[grid.uuid] = len(names)
-                self._property_names[grid.uuid] = tuple(names)
-            if is_geological:
-                self._geological_grid_uuid = grid.uuid
         self._grids = grids
 
     def _require_selected_grid(self) -> None:
@@ -620,10 +628,9 @@ class PetrelProjectReader:
         *,
         required: bool = True,
     ) -> PetrelPropertyReader | None:
-        normalized = _plain_uuid(property_uuid)
-        prop = next((item for item in self._properties if _plain_uuid(item.uuid) == normalized), None)
-        if prop is None:
-            raise ValueError(f"Petrel property UUID not found: {property_uuid}")
+        prop = self._property_by_uuid(property_uuid)
+        if not self._matches_selected_grid(prop):
+            raise ValueError(f"Petrel property {prop.title} does not match the selected grid")
         cached = self._native_property_readers.get(prop.uuid)
         if cached is not None:
             return cached
@@ -641,7 +648,7 @@ class PetrelProjectReader:
             return None
         selected_shape = self.get_grid_shape()
         native_shape = (native.layout.ni, native.layout.nj, native.layout.nk)
-        if all(selected_shape) and native_shape != selected_shape:
+        if any(expected is not None and actual != expected for actual, expected in zip(native_shape, selected_shape)):
             if required:
                 raise ValueError(
                     f"Petrel property shape {native_shape} does not match selected grid {selected_shape}"
@@ -745,26 +752,12 @@ def _query_project_objects(data_path: Path, blob_types: tuple[str, ...]) -> list
         ]
 
 
-def _property_grid_assignments(data_path: Path) -> dict[str, str]:
-    with sqlite3.connect(f"file:{data_path}?mode=ro", uri=True) as connection:
-        rows = connection.execute(
-            """
-            select data_pk, droid, blob_type
-              from data
-             where blob_type in ('PillarGrid2', 'FloatProperty', 'IntProperty')
-             order by data_pk
-            """
-        )
-        current_grid: str | None = None
-        previous_type: str | None = None
-        assignments: dict[str, str] = {}
-        for _data_pk, droid, blob_type in rows:
-            if blob_type == "PillarGrid2":
-                current_grid = None if previous_type == "PillarGrid2" else _petrel_droid(str(droid))
-            elif current_grid is not None:
-                assignments[_plain_uuid(str(droid))] = current_grid
-            previous_type = str(blob_type)
-        return assignments
+def _compatible_property(native: PropertyInfo, companion: PropertyInfo) -> bool:
+    if native.supporting_grid_uuid and (
+        _plain_uuid(native.supporting_grid_uuid) != _plain_uuid(companion.supporting_grid_uuid or "")
+    ):
+        return False
+    return not native.shape or not companion.shape or native.shape == companion.shape
 
 
 def _grid_to_dict(grid: GridInfo) -> dict[str, object]:

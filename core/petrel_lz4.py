@@ -29,6 +29,7 @@ class PetrelLz4Blob:
         self.data_pk = int(data_pk)
         self._parts = _blob_part_locations(self.data_path, self.data_pk)
         self.blocks = self._index_blocks()
+        self._block_offsets = [block.uncompressed_offset for block in self.blocks]
         self.uncompressed_size = sum(block.uncompressed_size for block in self.blocks)
 
     def iter_blocks(self) -> Iterator[bytes]:
@@ -43,7 +44,7 @@ class PetrelLz4Blob:
             )
         if size == 0:
             return b""
-        block_offsets = [block.uncompressed_offset for block in self.blocks]
+        block_offsets = self._block_offsets
         first_index = bisect_right(block_offsets, offset) - 1
         last_index = bisect_right(block_offsets, offset + size - 1) - 1
         output = bytearray()
@@ -113,6 +114,23 @@ def read_first_petrel_lz4_block(data_path: str | Path, data_pk: int) -> bytes:
     compressed_size, _checksum = struct.unpack_from("<II", header, len(PETREL_LZ4_MAGIC))
     compressed = _read_blob_range(path, parts, len(header), compressed_size)
     return _decompress(compressed, int(data_pk))
+
+
+def iter_petrel_file_blocks(path: Path) -> Iterator[bytes]:
+    """Read standalone Model.ptd files without retaining the entire model in RAM."""
+    with path.open("rb") as source:
+        if source.read(4) != PETREL_LZ4_MAGIC:
+            raise ValueError(f"Unsupported Petrel file compression: {path.name}")
+        while header := source.read(8):
+            if len(header) != 8:
+                raise EOFError("Truncated Petrel LZ4 file header")
+            size, _checksum = struct.unpack("<II", header)
+            if not 0 < size <= 2 * PETREL_LZ4_BLOCK_SIZE:
+                raise ValueError(f"Invalid Petrel LZ4 file block size: {size}")
+            compressed = source.read(size)
+            if len(compressed) != size:
+                raise EOFError("Truncated Petrel LZ4 file block")
+            yield _decompress(compressed, data_pk=-1)
 
 
 def read_petrel_lz4_file(path: str | Path, *, max_bytes: int | None = None) -> bytes:

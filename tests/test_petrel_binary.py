@@ -3,6 +3,8 @@ from __future__ import annotations
 import struct
 import uuid
 
+import numpy as np
+
 from core.petrel_grid_reader import (
     _detect_geometry_mode,
     _parse_horizontal_shape_data,
@@ -13,6 +15,9 @@ from core.petrel_grid_reader import (
 from core.petrel_model_metadata import extract_petrel_object_names, extract_petrel_parent_names
 from core.petrel_property_reader import (
     PetrelPropertyReader,
+    _clean_value,
+    _clean_values,
+    _parse_layout,
     _parse_property_shape_data,
     _read_property_dictionary_extension,
     _strip_binary_segment_frame,
@@ -121,6 +126,7 @@ def test_decodes_dummy_well_shape_md_and_xyz_records():
         "dx_tn",
         "dy_tn",
         "dls",
+        "Size",
     ]
     dictionary = b"BXML\x01" + b"".join(
         b"\xa1" + bytes((len(name),)) + name.encode("ascii") for name in names
@@ -142,7 +148,7 @@ def test_decodes_dummy_well_shape_md_and_xyz_records():
             + b"".join(tag(index) + b"\x81" for index in range(5, 10))
             + b"\x01"
         )
-    body = tag(0) + b"\x06\x08\x88\x02" + b"".join(records)
+    body = tag(0) + b"\x06\x14\x88\x02" + b"".join(records)
     page_size = bytes(((len(body) & 0x7F) | 0x80, len(body) >> 7))
     raw = dictionary + page_size + body
 
@@ -222,6 +228,43 @@ def test_reads_late_sparse_property_dictionary():
         "page",
         "float",
     ]
+
+
+def test_sparse_properties_without_undef_checked():
+    def dictionary(names):
+        return b"".join(bytes((0xA1, len(name))) + name.encode() for name in names) + b"\xa0"
+
+    class Blob:
+        def read_range(self, start, size):
+            return data[start:start + size]
+
+    for kind, names, primitive, width in [
+        ("FloatProperty", ["values", "no_elements", "pages", "page", "float"], b"\x01\x91", 4),
+        ("IntProperty", ["values", "DiscreteUShortVector", "getData", "no_elements", "pages", "page", "short"],
+         b"\x01\x8b", 2),
+    ]:
+        initial = ["cell_size", "int", "bitmask"]
+        count = bytes((0x42, 2 * (len(initial) + names.index("no_elements"))))
+        tag = bytes((0x42, 2 * (len(initial) + len(names) - 1)))
+        data = (b"BXML\x01" + dictionary(initial) + b"B\x00\x03B\x02\x01\x8d\x03"
+                + struct.pack("<III", 2, 2, 2) + b"B\x04\x06\x08\x88\xff\xa2"
+                + struct.pack("<I", 1) + b"\x0f" + dictionary(names)
+                + count + b"\x8d" + struct.pack("<I", 4) + tag + primitive + b"\x04")
+        blob = Blob()
+        blob.uncompressed_size = len(data)
+        layout = _parse_layout(blob, 1, kind)
+        assert layout.value_count == 4 and layout.element_count == 8
+        assert layout.defined_mask_storage_size == 1
+        assert layout.value_offset == len(data)
+        assert layout.item_size == width
+
+
+def test_discrete_ushort_preserves_layer_255():
+    values = np.array([0, 255, 370, 65535], dtype="<u2")
+    np.testing.assert_equal(_clean_values(values, "IntProperty"), [0, 255, 370, np.nan])
+    assert _clean_value(values[1], "IntProperty") == 255
+    assert _clean_value(values[-1], "IntProperty") == ""
+    assert _clean_value(np.uint8(255), "IntProperty") == ""
 
 
 def test_maps_dense_cell_indices_through_sparse_property_mask():
